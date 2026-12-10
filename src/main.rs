@@ -201,7 +201,8 @@ fn init_logging(verbose: u8) {
     };
 
     env_logger::Builder::new()
-        .filter_level(level)
+        .filter_level(log::LevelFilter::Off)
+        .filter_module("fio_fetcher", level)
         .format_timestamp_secs()
         .init();
 }

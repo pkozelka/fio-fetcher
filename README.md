@@ -47,6 +47,23 @@ window and has not been covered. No banking write endpoints are used.
 python3 -B -m unittest discover -s scripts -p 'test_fio_sync.py' -v
 ```
 
+## Importing an Internetbanking CSV
+
+Keep the original file under the private data directory, with its bank-exported
+filename. Run:
+
+```sh
+python3 scripts/fio_csv_import.py --data-dir .data --csv "$FIO_CSV" \
+  --account "$FIO_ACCOUNT" --label "$FIO_LABEL"
+```
+
+Rows live in `csv_movements` and retain their original fields and row numbers;
+`csv_sources` tracks their file checksum. Re-importing the same bytes adds no
+rows. Visually identical rows are preserved within an export. CSV rows are not
+treated as bank-identified API transactions, cannot prove date range coverage,
+and are not merged or deduplicated across separate CSV sources. Keep multiple
+potentially overlapping sources separate until they can be reconciled.
+
 ## Installation
 
 ### From source

@@ -13,6 +13,40 @@ CLI to fetch Czech FIO banka transactions via their REST API and store them loca
 - Multi-account support via config file (`list-accounts` subcommand)
 - **Google Sheets storage** (feature-gated) — stores transactions in a Google Sheets spreadsheet with year tabs
 
+## Reliable local history sync
+
+Use a **read-only** token in a private file, never pass it as a CLI value or put
+it in this repository. For the persistent local archive use:
+
+```sh
+umask 077
+mkdir -p .data
+python3 scripts/fio_sync.py --account "$FIO_ACCOUNT" \
+  --token-file "$FIO_TOKEN_FILE" --data-dir .data --jsonl
+```
+
+By default the first sync requests the latest 90 calendar dates including today,
+using Prague time. Later runs use recorded **successful date ranges**, not the
+date of the last transaction, and re-read the most recent 7 dates. An empty
+successful range still counts as covered. Malformed or rejected responses do
+not advance coverage, and overlapping transaction IDs are not duplicated.
+SQLite stores the exact response and movement rows together; the optional
+JSONL file is derived and is rewritten atomically. Use a single private archive
+directory per account, and do not run another client on the same token in
+parallel. Progress output contains only counts and date ranges.
+
+To request older data, wait until the owner unlocks history in Fio, then use
+`--historical --from-date YYYY-MM-DD` (see the
+[Fio API manual](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=4)).
+The archive records each covered window separately; after the unlock expires,
+repeat with the same date range and it will resume without assuming success.
+Exit 4 means part of the requested date range was outside the accessible
+window and has not been covered. No banking write endpoints are used.
+
+```sh
+python3 -B -m unittest discover -s scripts -p 'test_fio_sync.py' -v
+```
+
 ## Installation
 
 ### From source

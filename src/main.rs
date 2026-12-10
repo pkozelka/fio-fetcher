@@ -37,7 +37,7 @@ enum Commands {
         account_id: String,
 
         /// FIO API token (or read from config / FIO_TOKEN env var)
-        #[arg(long, env = "FIO_TOKEN")]
+        #[arg(long, env = "FIO_TOKEN", hide_env_values = true)]
         token: Option<String>,
 
         /// Start date (YYYY-MM-DD). Auto-resumes from last known date if omitted.
@@ -110,7 +110,8 @@ fn load_config() -> Result<Config> {
     }
 
     let content = std::fs::read_to_string(&config_path)?;
-    let config: Config = toml::from_str(&content)?;
+    let config: Config =
+        toml::from_str(&content).map_err(|_| anyhow::anyhow!("Invalid Fio config"))?;
     Ok(config)
 }
 
@@ -229,6 +230,18 @@ fn main() -> Result<()> {
             json,
         } => {
             let config = load_config()?;
+            let account_id = config
+                .accounts
+                .iter()
+                .find(|a| a.name == account_id)
+                .map(|a| a.account_id.clone())
+                .unwrap_or(account_id);
+            anyhow::ensure!(
+                !account_id.is_empty()
+                    && account_id.len() <= 10
+                    && account_id.bytes().all(|x| x.is_ascii_digit()),
+                "Invalid Fio account number"
+            );
             let token = find_token_for_account(&config, &account_id, token)?;
 
             let to = match &to_date {
@@ -240,8 +253,8 @@ fn main() -> Result<()> {
 
             // Determine from_date: explicit > auto-resume from storage
             let from = match &from_date {
-                Some(s) => parse_date(s)?,
-                None => {
+                Some(s) if s != "auto" => parse_date(s)?,
+                _ => {
                     let storage = create_storage(
                         &storage,
                         &account_id,
@@ -276,8 +289,15 @@ fn main() -> Result<()> {
                 gdrive_impersonate.as_deref(),
             )?;
 
-            let results =
-                fetcher::fetch_transactions(&client, storage.as_mut(), &from, &to, limit, json)?;
+            let results = fetcher::fetch_transactions(
+                &client,
+                storage.as_mut(),
+                &from,
+                &to,
+                &account_id,
+                limit,
+                json,
+            )?;
 
             let stored = results
                 .iter()
@@ -298,6 +318,7 @@ fn main() -> Result<()> {
                 skipped,
                 failed
             );
+            anyhow::ensure!(failed == 0, "One or more transactions could not be stored");
         }
         Commands::ListAccounts => {
             let config = load_config()?;

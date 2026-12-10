@@ -36,21 +36,15 @@ pub fn fetch_transactions(
     storage: &mut dyn TransactionStorage,
     from: &NaiveDate,
     to: &NaiveDate,
+    expected_account: &str,
     limit: u32,
     json_output: bool,
 ) -> Result<Vec<FetchResult>> {
-    // Get account info first
-    let account_info = client.get_info(from, to)?;
-    log::info!(
-        "Account: {} ({}) — opening balance: {}, closing balance: {}",
-        account_info.account_id,
-        account_info.currency,
-        account_info.opening_balance,
-        account_info.closing_balance,
+    let (account_info, transactions) = client.get_period(from, to)?;
+    anyhow::ensure!(
+        account_info.account_id.trim_start_matches('0') == expected_account.trim_start_matches('0'),
+        "Fio returned a different account; nothing was stored"
     );
-
-    // Fetch transactions
-    let transactions = client.get_transactions(from, to)?;
     log::info!(
         "Fetched {} transactions for period {} to {}",
         transactions.len(),

@@ -4,11 +4,12 @@ use serde::{Deserialize, Serialize};
 
 /// Trait for FIO Banka API client.
 pub trait FioClient {
-    /// Fetch transactions for a date range.
-    fn get_transactions(&self, from: &NaiveDate, to: &NaiveDate) -> Result<Vec<Transaction>>;
-
-    /// Fetch account info (requires at least one API call).
-    fn get_info(&self, from: &NaiveDate, to: &NaiveDate) -> Result<AccountInfo>;
+    /// Fetch both account metadata and transactions in one request.
+    fn get_period(
+        &self,
+        from: &NaiveDate,
+        to: &NaiveDate,
+    ) -> Result<(AccountInfo, Vec<Transaction>)>;
 }
 
 /// A single FIO bank transaction.

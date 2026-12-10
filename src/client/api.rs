@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
-use log::{debug, info, warn};
+use log::{info, warn};
 use serde::Deserialize;
 use std::time::Instant;
 
@@ -24,6 +24,8 @@ impl FioApiClient {
     pub fn new(token: &str) -> Self {
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .expect("Failed to create HTTP client");
         Self {
@@ -50,6 +52,11 @@ impl FioApiClient {
 
     /// Fetch the full FIO API response for a date range.
     fn fetch_period(&self, from: &NaiveDate, to: &NaiveDate) -> Result<FioApiResponse> {
+        anyhow::ensure!(
+            self.token.len() == 64 && self.token.bytes().all(|c| c.is_ascii_alphanumeric()),
+            "Invalid Fio API token format"
+        );
+        anyhow::ensure!(from <= to, "Invalid date range");
         self.rate_limit();
         let url = format!(
             "{}/periods/{}/{}/{}/transactions.json",
@@ -59,71 +66,63 @@ impl FioApiClient {
             to.format("%Y-%m-%d"),
         );
         info!("Fetching transactions from {} to {}", from, to);
-        debug!(
-            "FIO API URL: {} (token hidden)",
-            &url[..url.len().saturating_sub(self.token.len() + 8)]
-        );
-
         let response = self
             .client
             .get(&url)
             .send()
-            .with_context(|| "Failed to fetch transactions from FIO API".to_string())?;
+            .map_err(|e| e.without_url())
+            .context("Failed to fetch transactions from Fio API")?;
 
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().unwrap_or_default();
-            anyhow::bail!(
-                "FIO API returned HTTP {}: {}",
-                status,
-                body.chars().take(500).collect::<String>()
-            );
+            anyhow::bail!("Fio API returned HTTP {}", status);
         }
 
         let body = response
             .text()
-            .with_context(|| "Failed to read FIO API response")?;
+            .map_err(|e| e.without_url())
+            .context("Failed to read Fio API response")?;
         let api_response: FioApiResponse =
-            serde_json::from_str(&body).with_context(|| "Failed to parse FIO API response")?;
+            serde_json::from_str(&body).map_err(|_| anyhow::anyhow!("Invalid Fio API response"))?;
 
         Ok(api_response)
     }
 }
 
 impl FioClient for FioApiClient {
-    fn get_transactions(&self, from: &NaiveDate, to: &NaiveDate) -> Result<Vec<Transaction>> {
-        let api_response = self.fetch_period(from, to)?;
-        let transactions = api_response
-            .account_statement
-            .transaction_list
-            .map(|tl| {
-                tl.transaction
-                    .into_iter()
-                    .filter_map(|raw| raw.to_transaction())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-
-        info!(
-            "Fetched {} transactions for period {} to {}",
-            transactions.len(),
-            from,
-            to
-        );
-        Ok(transactions)
-    }
-
-    fn get_info(&self, from: &NaiveDate, to: &NaiveDate) -> Result<AccountInfo> {
-        let api_response = self.fetch_period(from, to)?;
-        let info = api_response.account_statement.info;
-        Ok(AccountInfo {
-            account_id: info.account_id,
-            currency: info.currency,
-            iban: info.iban,
-            bic: info.bic,
-            opening_balance: info.opening_balance,
-            closing_balance: info.closing_balance,
-        })
+    fn get_period(
+        &self,
+        from: &NaiveDate,
+        to: &NaiveDate,
+    ) -> Result<(AccountInfo, Vec<Transaction>)> {
+        let statement = self.fetch_period(from, to)?.account_statement;
+        let mut transactions = Vec::new();
+        if let Some(list) = statement.transaction_list {
+            let mut ids = std::collections::HashSet::new();
+            for raw in list.transaction {
+                let t = raw
+                    .to_transaction()
+                    .context("Malformed transaction; period not stored")?;
+                anyhow::ensure!(
+                    t.date >= *from && t.date <= *to,
+                    "Transaction out of period"
+                );
+                anyhow::ensure!(ids.insert(t.id), "Duplicate transaction in period");
+                transactions.push(t);
+            }
+        }
+        let info = statement.info;
+        Ok((
+            AccountInfo {
+                account_id: info.account_id,
+                currency: info.currency,
+                iban: info.iban,
+                bic: info.bic,
+                opening_balance: info.opening_balance,
+                closing_balance: info.closing_balance,
+            },
+            transactions,
+        ))
     }
 }
 
@@ -131,11 +130,13 @@ impl FioClient for FioApiClient {
 
 /// Top-level FIO API response.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct FioApiResponse {
     account_statement: FioAccountStatement,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct FioAccountStatement {
     info: FioAccountInfo,
     transaction_list: Option<FioTransactionList>,
@@ -182,13 +183,19 @@ impl FioRawTransaction {
     fn to_transaction(&self) -> Option<Transaction> {
         let id = self.get_i64("column22")?;
         let date = self.get_date("column0")?;
-        let amount = self.get_f64("column1").unwrap_or(0.0);
+        let amount = self.get_f64("column1").filter(|v| v.is_finite())?;
+        let currency = self
+            .get_string("column2")
+            .filter(|v| v.len() == 3 && v.bytes().all(|c| c.is_ascii_uppercase()))?;
+        if id <= 0 {
+            return None;
+        }
 
         Some(Transaction {
             id,
             date,
             amount,
-            currency: self.get_string("column2").unwrap_or_default(),
+            currency,
             counter_account: self.get_string("column3").unwrap_or_default(),
             counter_account_name: self.get_string("column14").unwrap_or_default(),
             bank_code: self.get_string("column4").unwrap_or_default(),

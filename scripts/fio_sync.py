@@ -85,7 +85,8 @@ def decode(body, account, start, end):
             if not start <= day <= end:
                 raise Failure("Transaction is outside the requested period")
             amount = money(row["column1"]["value"])
-            currency = row["column2"]["value"]
+            # Fio API: column14 is currency; column2 is the optional counterparty account.
+            currency = row["column14"]["value"]
             if not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency):
                 raise Failure("Missing or invalid transaction currency")
             if row_id in records:

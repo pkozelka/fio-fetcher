@@ -14,9 +14,10 @@ NOW=date(2026,12,10)
 TOKEN="Z"*64
 ACCOUNT="1234567890"
 
-def item(i,d,amount="-17.030"):
+def item(i,d,amount="-17.030",currency="CZK",counterparty=None):
     return {"column22":{"value":str(i)},"column0":{"value":str(d)+"+0100"},
-            "column1":{"value":amount},"column2":{"value":"CZK"}}
+            "column1":{"value":amount},"column14":{"value":currency,"id":14},
+            "column2":None if counterparty is None else {"value":counterparty,"id":2}}
 
 def payload(start,end,rows=None,account=ACCOUNT):
     return json.dumps({"accountStatement":{"info":{
@@ -81,8 +82,12 @@ class Sync(unittest.TestCase):
         rc,s=self.invoke(payload)
         self.assertEqual((rc,s["completed_periods_this_run"],s["transactions_total"]),(0,0,0))
         self.assertEqual(len(self.calls),1)
+    def test_documented_currency_field_with_and_without_counterparty(self):
+        rows=[item(1,NOW,currency="USD",counterparty="123456789"),item(2,NOW,currency="CZK")]
+        parsed=decode(payload(NOW,NOW,rows),ACCOUNT,NOW,NOW)
+        self.assertEqual([json.loads(parsed[i][1])["currency"] for i in (1,2)],["USD","CZK"])
     def test_missing_currency_wrong_account_clipped_period_and_duplicate_fail(self):
-        bad=item(1,NOW);del bad["column2"]
+        bad=item(1,NOW);del bad["column14"]
         for body in (payload(NOW,NOW,[bad]),payload(NOW,NOW,account="9"),
                      payload(NOW-timedelta(days=1),NOW),payload(NOW,NOW,[item(1,NOW),item(1,NOW)])):
             with self.assertRaises(Failure):decode(body,ACCOUNT,NOW,NOW)

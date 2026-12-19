@@ -335,16 +335,7 @@ fn main() -> Result<()> {
                 println!("Configured FIO accounts:");
                 println!();
                 for account in &config.accounts {
-                    let token_preview = if account.token.len() > 8 {
-                        format!(
-                            "{}...{}",
-                            &account.token[..4],
-                            &account.token[account.token.len() - 4..]
-                        )
-                    } else {
-                        "*".repeat(account.token.len())
-                    };
-                    println!("  {} (token: {})", account.name, token_preview);
+                    println!("  {}", account.name);
                 }
             }
         }

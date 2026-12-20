@@ -150,9 +150,9 @@ struct FioAccountInfo {
     iban: String,
     bic: String,
     #[serde(rename = "openingBalance")]
-    opening_balance: f64,
+    opening_balance: serde_json::Number,
     #[serde(rename = "closingBalance")]
-    closing_balance: f64,
+    closing_balance: serde_json::Number,
 }
 
 #[derive(Debug, Deserialize)]
@@ -160,32 +160,56 @@ struct FioTransactionList {
     transaction: Vec<FioRawTransaction>,
 }
 
-/// A raw FIO transaction with column-based values.
-///
-/// FIO returns each transaction field as `columnN: {name: "...", value: "..."}`.
-/// We deserialize this into a HashMap-like structure for robust extraction.
 #[derive(Debug, Deserialize)]
-struct FioRawTransaction {
-    /// Dynamic columns keyed as "column0", "column1", etc.
-    #[serde(flatten)]
-    columns: std::collections::HashMap<String, FioColumnValue>,
+#[serde(transparent)]
+pub(crate) struct FioRawTransaction(pub serde_json::Value);
+
+pub(crate) fn scalar(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct FioColumnValue {
-    #[allow(dead_code)]
-    name: Option<String>,
-    value: serde_json::Value,
+pub(crate) fn prague_date(ms: i64) -> Option<NaiveDate> {
+    let d = jiff::Timestamp::from_millisecond(ms)
+        .ok()?
+        .in_tz("Europe/Prague")
+        .ok()?
+        .date();
+    NaiveDate::from_ymd_opt(d.year().into(), d.month() as u32, d.day() as u32)
+}
+
+pub(crate) fn bank_date(v: &serde_json::Value) -> Option<NaiveDate> {
+    if let Some(ms) = v.as_i64() {
+        return prague_date(ms);
+    }
+    let s = v.as_str()?;
+    let (date, offset) = s.split_at_checked(10)?;
+    if !offset.is_empty() {
+        let sign = offset.starts_with(['+', '-']);
+        let digits = offset.get(1..)?.replace(':', "");
+        if !sign
+            || !(offset.len() == 5 || offset.as_bytes().get(3) == Some(&b':') && offset.len() == 6)
+            || digits.len() != 4
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || &digits[..2] > "23"
+            || &digits[2..] > "59"
+        {
+            return None;
+        }
+    }
+    date.parse().ok()
 }
 
 impl FioRawTransaction {
-    /// Convert a raw FIO transaction into a typed Transaction struct.
-    fn to_transaction(&self) -> Option<Transaction> {
+    pub(crate) fn to_transaction(&self) -> Option<Transaction> {
         let id = self.get_i64("column22")?;
-        let date = self.get_date("column0")?;
-        let amount = self.get_f64("column1").filter(|v| v.is_finite())?;
+        let date = bank_date(&self.0["column0"]["value"])?;
+        let amount = self.get_string("column1")?.parse().ok()?;
         let currency = self
-            .get_string("column2")
+            .get_string("column14")
             .filter(|v| v.len() == 3 && v.bytes().all(|c| c.is_ascii_uppercase()))?;
         if id <= 0 {
             return None;
@@ -196,70 +220,32 @@ impl FioRawTransaction {
             date,
             amount,
             currency,
-            counter_account: self.get_string("column3").unwrap_or_default(),
-            counter_account_name: self.get_string("column14").unwrap_or_default(),
-            bank_code: self.get_string("column4").unwrap_or_default(),
+            counter_account: self.get_string("column2").unwrap_or_default(),
+            counter_account_name: self.get_string("column10").unwrap_or_default(),
+            bank_code: self.get_string("column3").unwrap_or_default(),
             vs: self.get_string("column5").unwrap_or_default(),
-            ks: self.get_string("column6").unwrap_or_default(),
-            ss: self.get_string("column7").unwrap_or_default(),
-            user_id: self.get_string("column8").unwrap_or_default(),
-            transaction_type: self.get_string("column9").unwrap_or_default(),
-            performed: self.get_string("column10").unwrap_or_default(),
+            ks: self.get_string("column4").unwrap_or_default(),
+            ss: self.get_string("column6").unwrap_or_default(),
+            user_id: self.get_string("column7").unwrap_or_default(),
+            transaction_type: self.get_string("column8").unwrap_or_default(),
+            performed: self.get_string("column9").unwrap_or_default(),
             message: self.get_string("column16").unwrap_or_default(),
             comment: self.get_string("column25").unwrap_or_default(),
-            instruction_id: self.get_i64("column18").unwrap_or(0),
+            instruction_id: self.get_i64("column17").unwrap_or(0),
             bic: self.get_string("column26").unwrap_or_default(),
         })
     }
 
     fn get_string(&self, key: &str) -> Option<String> {
-        self.columns
-            .get(key)
-            .and_then(|c| c.value.as_str())
-            .map(|s| s.to_string())
+        scalar(&self.0[key]["value"])
     }
-
     fn get_i64(&self, key: &str) -> Option<i64> {
-        self.columns
-            .get(key)
-            .and_then(|c| c.value.as_i64())
-            .or_else(|| {
-                // FIO sometimes returns numeric IDs as strings
-                self.columns
-                    .get(key)
-                    .and_then(|c| c.value.as_str())
-                    .and_then(|s| s.parse().ok())
-            })
-    }
-
-    fn get_f64(&self, key: &str) -> Option<f64> {
-        self.columns
-            .get(key)
-            .and_then(|c| c.value.as_f64())
-            .or_else(|| {
-                self.columns
-                    .get(key)
-                    .and_then(|c| c.value.as_str())
-                    .and_then(|s| s.parse().ok())
-            })
-    }
-
-    /// Parse a FIO date string. FIO uses format "2024-01-15+0200" (timezone offset without colon)
-    /// or "2024-01-15" (plain date).
-    fn get_date(&self, key: &str) -> Option<NaiveDate> {
         let s = self.get_string(key)?;
-        // Strip timezone offset: "2024-01-15+0200" → "2024-01-15"
-        let date_str = if let Some(pos) = s.find('+') {
-            &s[..pos]
-        } else if let Some(pos) = s.find('T') {
-            &s[..pos]
-        } else {
-            &s
-        };
-        NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse().ok())?
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,18 +256,18 @@ mod tests {
             "column22": {"name": "ID pohybu", "value": 12345678},
             "column0": {"name": "Datum", "value": "2024-01-15+0200"},
             "column1": {"name": "Objem", "value": -1500.0},
-            "column2": {"name": "Měna", "value": "CZK"},
-            "column3": {"name": "Protiúčet", "value": "123456789"},
-            "column4": {"name": "Kód banky", "value": "2010"},
-            "column5": {"name": "VS", "value": "12345678"},
-            "column6": {"name": "KS", "value": ""},
-            "column7": {"name": "SS", "value": ""},
-            "column8": {"name": "Uživatelská identifikace", "value": ""},
-            "column9": {"name": "Typ", "value": "Platba"},
-            "column10": {"name": "Provedl", "value": ""},
-            "column14": {"name": "Název protiúčtu", "value": "John Doe"},
+            "column14": {"name": "Měna", "value": "CZK"},
+            "column2": {"name": "Protiúčet", "value": "123456789"},
+            "column3": {"name": "Kód banky", "value": "2010"},
+            "column5": {"name": "VS", "value": "0012345678"},
+            "column4": {"name": "KS", "value": ""},
+            "column6": {"name": "SS", "value": "002"},
+            "column7": {"name": "Uživatelská identifikace", "value": ""},
+            "column8": {"name": "Typ", "value": "Platba"},
+            "column9": {"name": "Provedl", "value": ""},
+            "column10": {"name": "Název protiúčtu", "value": "John Doe"},
             "column16": {"name": "Zpráva pro příjemce", "value": "Invoice 123"},
-            "column18": {"name": "ID pokynu", "value": 12345678},
+            "column17": {"name": "ID pokynu", "value": 99},
             "column25": {"name": "Komentář", "value": ""},
             "column26": {"name": "BIC", "value": ""}
         }"#;
@@ -290,13 +276,15 @@ mod tests {
         let txn = raw.to_transaction().unwrap();
 
         assert_eq!(txn.id, 12345678);
+        assert_eq!(txn.instruction_id, 99);
+        assert_eq!(txn.ss, "002");
         assert_eq!(txn.date, NaiveDate::from_ymd_opt(2024, 1, 15).unwrap());
-        assert_eq!(txn.amount, -1500.0);
+        assert_eq!(txn.amount.to_string(), "-1500.0");
         assert_eq!(txn.currency, "CZK");
         assert_eq!(txn.counter_account, "123456789");
         assert_eq!(txn.counter_account_name, "John Doe");
         assert_eq!(txn.bank_code, "2010");
-        assert_eq!(txn.vs, "12345678");
+        assert_eq!(txn.vs, "0012345678");
         assert_eq!(txn.transaction_type, "Platba");
         assert_eq!(txn.message, "Invoice 123");
     }
@@ -307,7 +295,7 @@ mod tests {
             "column22": {"name": "ID", "value": 1},
             "column0": {"name": "Datum", "value": "2024-06-30+0200"},
             "column1": {"name": "Objem", "value": 100.0},
-            "column2": {"name": "Měna", "value": "CZK"}
+            "column14": {"name": "Měna", "value": "CZK"}
         }"#;
 
         let raw: FioRawTransaction = serde_json::from_str(raw_json).unwrap();
@@ -316,12 +304,22 @@ mod tests {
     }
 
     #[test]
+    fn exact_money_and_missing_currency() {
+        let mut row:FioRawTransaction=serde_json::from_str(r#"{"column22":{"value":"1"},"column0":{"value":1340661600000},"column1":{"value":-9007199254740993.030},"column2":{"value":"CZK"},"column10":null}"#).unwrap();
+        assert!(row.to_transaction().is_none());
+        row.0["column14"] = serde_json::json!({"value":"EUR"});
+        let t = row.to_transaction().unwrap();
+        assert_eq!(t.amount.to_string(), "-9007199254740993.030");
+        assert_eq!(t.date.to_string(), "2012-06-26");
+    }
+
+    #[test]
     fn test_date_parsing_plain() {
         let raw_json = r#"{
             "column22": {"name": "ID", "value": 1},
             "column0": {"name": "Datum", "value": "2024-01-15"},
             "column1": {"name": "Objem", "value": 100.0},
-            "column2": {"name": "Měna", "value": "CZK"}
+            "column14": {"name": "Měna", "value": "CZK"}
         }"#;
 
         let raw: FioRawTransaction = serde_json::from_str(raw_json).unwrap();

@@ -209,14 +209,8 @@ impl TransactionStorage for FilesystemStorage {
         index_obj["currency"] = serde_json::Value::String(account_info.currency.clone());
         index_obj["iban"] = serde_json::Value::String(account_info.iban.clone());
         index_obj["bic"] = serde_json::Value::String(account_info.bic.clone());
-        index_obj["opening_balance"] = serde_json::Value::Number(
-            serde_json::Number::from_f64(account_info.opening_balance)
-                .unwrap_or_else(|| serde_json::Number::from(0)),
-        );
-        index_obj["closing_balance"] = serde_json::Value::Number(
-            serde_json::Number::from_f64(account_info.closing_balance)
-                .unwrap_or_else(|| serde_json::Number::from(0)),
-        );
+        index_obj["opening_balance"] = account_info.opening_balance.clone().into();
+        index_obj["closing_balance"] = account_info.closing_balance.clone().into();
         index_obj["last_sync"] =
             serde_json::Value::String(Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string());
 
@@ -242,11 +236,11 @@ mod tests {
     use super::*;
     use crate::client::AccountInfo;
 
-    fn make_test_txn(id: i64, date: &str, amount: f64) -> Transaction {
+    fn make_test_txn(id: i64, date: &str, amount: &str) -> Transaction {
         Transaction {
             id,
             date: NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap(),
-            amount,
+            amount: amount.parse().unwrap(),
             currency: "CZK".to_string(),
             counter_account: "123456789".to_string(),
             counter_account_name: "Test".to_string(),
@@ -270,44 +264,39 @@ mod tests {
             currency: "CZK".to_string(),
             iban: "CZ1234567890123456789012".to_string(),
             bic: "FIOBCZPP".to_string(),
-            opening_balance: 100000.0,
-            closing_balance: 95000.0,
+            opening_balance: 100000.into(),
+            closing_balance: 95000.into(),
         }
     }
 
     #[test]
     fn test_filesystem_storage_roundtrip() {
-        let dir = std::env::temp_dir().join("fio_test_roundtrip");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
 
-        let mut storage = FilesystemStorage::new(dir.clone(), "2301234567");
-        let txn = make_test_txn(12345, "2024-01-15", -1500.0);
+        let mut storage = FilesystemStorage::new(dir.path().to_owned(), "2301234567");
+        let txn = make_test_txn(12345, "2024-01-15", "-9007199254740993.030");
         let info = make_test_info();
 
         assert!(!storage.transaction_exists(12345));
 
         storage.store_transaction(&txn, &info).unwrap();
 
+        let stored = fs::read_to_string(storage.account_dir().join("2024/2024-01.jsonl")).unwrap();
+        let decoded: Transaction = serde_json::from_str(&stored).unwrap();
+        assert_eq!(decoded.amount.to_string(), "-9007199254740993.030");
         assert!(storage.transaction_exists(12345));
         assert!(!storage.transaction_exists(99999));
 
         let latest = storage.get_latest_transaction_date().unwrap();
         assert_eq!(latest, Some(NaiveDate::from_ymd_opt(2024, 1, 15).unwrap()));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_get_latest_date_empty_dir() {
-        let dir = std::env::temp_dir().join("fio_test_empty");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
 
-        let storage = FilesystemStorage::new(dir.clone(), "9999999999");
+        let storage = FilesystemStorage::new(dir.path().to_owned(), "9999999999");
         let result = storage.get_latest_transaction_date().unwrap();
         assert!(result.is_none());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

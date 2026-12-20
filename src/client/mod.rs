@@ -21,34 +21,34 @@ pub struct Transaction {
     #[serde(with = "naive_date_opt")]
     pub date: NaiveDate,
     /// Amount (column1, negative for debits)
-    pub amount: f64,
-    /// Currency (column2)
+    pub amount: serde_json::Number,
+    /// Currency (column14)
     pub currency: String,
-    /// Counter account number (column3)
+    /// Counter account number (column2)
     #[serde(default)]
     pub counter_account: String,
-    /// Counter account name (column14)
+    /// Counter account name (column10)
     #[serde(default)]
     pub counter_account_name: String,
-    /// Bank code of counter account (column4)
+    /// Bank code of counter account (column3)
     #[serde(default)]
     pub bank_code: String,
     /// Variable symbol (column5)
     #[serde(default)]
     pub vs: String,
-    /// Constant symbol (column6)
+    /// Constant symbol (column4)
     #[serde(default)]
     pub ks: String,
-    /// Specific symbol (column7)
+    /// Specific symbol (column6)
     #[serde(default)]
     pub ss: String,
-    /// User identification (column8)
+    /// User identification (column7)
     #[serde(default)]
     pub user_id: String,
-    /// Transaction type (column9)
+    /// Transaction type (column8)
     #[serde(default)]
     pub transaction_type: String,
-    /// Performed by (column10)
+    /// Performed by (column9)
     #[serde(default)]
     pub performed: String,
     /// Message for recipient (column16)
@@ -57,7 +57,7 @@ pub struct Transaction {
     /// Comment (column25)
     #[serde(default)]
     pub comment: String,
-    /// Instruction ID (column18)
+    /// Instruction ID (column17)
     #[serde(default)]
     pub instruction_id: i64,
     /// BIC/SWIFT code (column26)
@@ -72,8 +72,8 @@ pub struct AccountInfo {
     pub currency: String,
     pub iban: String,
     pub bic: String,
-    pub opening_balance: f64,
-    pub closing_balance: f64,
+    pub opening_balance: serde_json::Number,
+    pub closing_balance: serde_json::Number,
 }
 
 /// Custom serde helper for NaiveDate that handles missing/empty dates.

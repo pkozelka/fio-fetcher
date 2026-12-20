@@ -11,7 +11,7 @@ use crate::storage::TransactionStorage;
 pub struct FetchResult {
     pub id: i64,
     pub date: String,
-    pub amount: f64,
+    pub amount: serde_json::Number,
     pub currency: String,
     pub counter_account_name: String,
     pub comment: String,
@@ -68,7 +68,7 @@ pub fn fetch_transactions(
             results.push(FetchResult {
                 id: txn.id,
                 date: txn.date.format("%Y-%m-%d").to_string(),
-                amount: txn.amount,
+                amount: txn.amount.clone(),
                 currency: txn.currency.clone(),
                 counter_account_name: txn.counter_account_name.clone(),
                 comment: txn.comment.clone(),
@@ -90,7 +90,7 @@ pub fn fetch_transactions(
                 results.push(FetchResult {
                     id: txn.id,
                     date: txn.date.format("%Y-%m-%d").to_string(),
-                    amount: txn.amount,
+                    amount: txn.amount.clone(),
                     currency: txn.currency.clone(),
                     counter_account_name: txn.counter_account_name.clone(),
                     comment: txn.comment.clone(),
@@ -103,7 +103,7 @@ pub fn fetch_transactions(
                 results.push(FetchResult {
                     id: txn.id,
                     date: txn.date.format("%Y-%m-%d").to_string(),
-                    amount: txn.amount,
+                    amount: txn.amount.clone(),
                     currency: txn.currency.clone(),
                     counter_account_name: txn.counter_account_name.clone(),
                     comment: txn.comment.clone(),

@@ -152,29 +152,48 @@ fn key(info: &Value) -> Result<Key> {
     })
 }
 
-fn latest(raw: &[u8], account: &str) -> Result<Key> {
-    // Section 5.2.6 specifies the request but no response encoding. Only
-    // explicit fields can seed a by-id lookup. Never pair a bare ID with now.
-    let v: Value = serde_json::from_slice(raw).map_err(|_| {
-        let body = raw.trim_ascii();
-        let kind = if body.is_empty() {
-            "empty"
-        } else if body.starts_with(b"<") {
-            "markup"
-        } else if body
-            .iter()
-            .all(|c| c.is_ascii_digit() || b"/-;., ".contains(c))
-        {
-            "unlabelled numeric text"
-        } else {
-            "unknown encoding"
-        };
-        anyhow::anyhow!("Unverified lastStatement ({kind}); need labelled year and official number")
-    })?;
-    ensure!(
-        !v.is_number() && !v.is_string(),
-        "Unverified scalar lastStatement; no verified year/number pair"
-    );
+// Section 5.2.6 gives no wire format. The requested month supplies the
+// only year we may probe. A numeric hint never establishes a binding.
+fn numeric_hint(body: &[u8], requested_year: i32) -> Result<Key> {
+    ensure!(body.len() <= 32, "Oversized numeric lastStatement hint");
+    let text = std::str::from_utf8(body)?;
+    let fields =
+        regex::Regex::new(r"\A([0-9]{1,4})(?:(?:[ \t]*[/;.,-][ \t]*|[ \t]+)([0-9]{1,4}))?\z")?;
+    let parts = fields
+        .captures(text)
+        .context("Unsupported numeric lastStatement layout")?;
+    let first = &parts[1];
+    let id = match parts.get(2).map(|m| m.as_str()) {
+        None => first,
+        Some(second) => {
+            let (year, number) = match (first.len(), second.len()) {
+                (4, 1..=3) => (first, second),
+                (1..=3, 4) => (second, first),
+                _ => anyhow::bail!("Ambiguous numeric lastStatement pair"),
+            };
+            ensure!(
+                year.parse::<i32>()? == requested_year,
+                "Statement hint outside requested year"
+            );
+            number
+        }
+    };
+    ensure!(id.len() <= 3, "Missing bounded statement number");
+    let id = id.parse::<u32>()?;
+    ensure!(id > 0, "Invalid statement number");
+    Ok(Key {
+        year: requested_year,
+        id,
+    })
+}
+
+fn latest(raw: &[u8], account: &str, requested_year: i32) -> Result<Key> {
+    let body = raw.trim_ascii();
+    if body.first().is_some_and(u8::is_ascii_digit) {
+        return numeric_hint(body, requested_year);
+    }
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|_| anyhow::anyhow!("Unsupported lastStatement encoding"))?;
     let info = if let Some(statement) = v.get("accountStatement") {
         &statement["info"]
     } else {
@@ -183,7 +202,12 @@ fn latest(raw: &[u8], account: &str) -> Result<Key> {
     if info.get("accountId").is_some() || info.get("bankId").is_some() {
         verify_account(info, account)?
     }
-    key(info).context("Unverified lastStatement identity; need explicit yearList and idList")
+    let hint = key(info).context("Missing lastStatement identity")?;
+    ensure!(
+        hint.year == requested_year,
+        "Statement hint outside requested year"
+    );
+    Ok(hint)
 }
 
 fn binding(raw: &[u8], account: &str) -> Result<(Date, Key)> {
@@ -291,7 +315,7 @@ impl Statements {
             let raw = self
                 .source
                 .fetch(db, Request::LastStatement, || self.verify_day(day))?;
-            latest(&raw, account)
+            latest(&raw, account, month.year())
         }
     }
 
@@ -307,12 +331,17 @@ impl Statements {
             })?;
         let (actual, verified) = binding(&raw, &self.local.account)?;
         ensure!(k == verified, "By-id identity mismatch");
-        remember(db, actual, k)?;
+        // A confirmed later month is useful as an anchor for a subsequent
+        // run. Never bind it to the gap, or cache a stale earlier result.
+        if actual > month && actual <= eligible(day) {
+            remember(db, actual, verified)?;
+        }
         ensure!(
             actual == month,
             "Official statement covers a different month; newest gap unresolved, no PDF requested"
         );
-        Ok(k)
+        remember(db, month, verified)?;
+        Ok(verified)
     }
 
     pub fn run(self) -> Result<()> {
@@ -415,6 +444,46 @@ impl Statements {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_numeric_hints() {
+        for text in [
+            "7",
+            "007\r\n",
+            "2024/7",
+            "007 / 2024",
+            "7;2024",
+            "2024-07",
+            "2024 7",
+            "7.2024",
+            "2024,007",
+        ] {
+            let hint = latest(text.as_bytes(), "123", 2024).unwrap();
+            assert_eq!((hint.year, hint.id), (2024, 7));
+        }
+        for text in [
+            "0",
+            "000",
+            "0007",
+            "2024",
+            "7/8",
+            "2024/2024",
+            "2024/7/1",
+            "2023/7",
+            "7/2025",
+            "7.0",
+            "-7",
+            "+7",
+            "7e1",
+            "7\n8",
+            "7;;2024",
+            "2024-01-31",
+            "2024007",
+            "7                             /2024",
+        ] {
+            assert!(latest(text.as_bytes(), "123", 2024).is_err());
+        }
+    }
+
     #[test]
     fn prague_cutoff() {
         let date = |s: &str| s.parse::<Date>().unwrap();

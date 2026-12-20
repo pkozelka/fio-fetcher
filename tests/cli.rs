@@ -391,13 +391,75 @@ mod statements {
         assert_eq!(count(dir, "statement_attempts"), 2);
     }
     #[test]
+    fn numeric_hints_require_by_id_before_pdf_at_year_boundary() {
+        for hint in ["9\r\n", "009", "2023/009", "9;2023"] {
+            let h = home();
+            let dir = h.path();
+            // The eligible gap is December of the previous year. Only
+            // official statement 9 has a metadata fixture, never number 12.
+            metadata(dir, 9, "2023-12-01", "2023-12-31");
+            fs::write(dir.join("lastStatement"), hint).unwrap();
+            let invoke = |args: &[&str]| replay(dir, "2024-01-03", "2023-12", args);
+            assert!(ok(invoke(&["--metadata-only"])).contains("verified"));
+            assert_eq!(count(dir, "statement_attempts"), 0);
+            let db = Connection::open(dir.join("123.sqlite")).unwrap();
+            db.query_row(
+                "SELECT 1 FROM statement_metadata WHERE month='2023-12-01' AND year=2023 AND number=9",
+                [], |_| Ok(()),
+            ).unwrap();
+
+            fs::remove_file(dir.join("lastStatement")).unwrap();
+            fs::remove_file(dir.join("2023-9.json")).unwrap();
+            let original = pdf("123", "2023-12-01 - 2023-12-31");
+            fs::write(dir.join("2023-9.pdf"), &original).unwrap();
+            assert!(ok(invoke(&[])).contains("archived"));
+            assert_eq!(
+                fs::read(dir.join("123/2023-12-fio-9.pdf")).unwrap(),
+                original
+            );
+            assert!(ok(invoke(&[])).contains("covered"));
+            assert_eq!(count(dir, "statement_attempts"), 1);
+        }
+    }
+
+    #[test]
+    fn numeric_discovery_does_not_try_alternative_keys() {
+        let h = home();
+        let dir = h.path();
+        // Leave otherwise valid decoys for a month-number fallback, a
+        // different number, and an out-of-year latest response.
+        metadata(dir, 12, "2023-12-01", "2023-12-31");
+        metadata(dir, 8, "2023-12-01", "2023-12-31");
+        metadata(dir, 9, "2024-01-01", "2024-01-31");
+        let invoke = || replay(dir, "2024-01-03", "2023-12", &["--metadata-only"]);
+        fs::write(dir.join("lastStatement"), "9").unwrap();
+        assert!(!invoke().status.success());
+        metadata(dir, 9, "2023-12-01", "2023-12-31");
+        for hint in [
+            "2024/9",
+            "9-2024",
+            "9/12",
+            "2023/9/1",
+            "2023/009/8",
+            "000",
+            "2023",
+        ] {
+            fs::write(dir.join("lastStatement"), hint).unwrap();
+            let output = invoke();
+            assert!(!output.status.success());
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(hint));
+        }
+        assert_eq!(count(dir, "statement_metadata"), 0);
+        assert_eq!(count(dir, "statement_attempts"), 0);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+    }
+
+    #[test]
     fn no_early_pdf_or_unverified_year() {
         let h = home();
         let dir = h.path();
         let invoke = || replay(dir, "2024-03-02", "2024-01", &[]);
         for raw in [
-            "7",
-            "2024/7",
             r#"{"idList":7}"#,
             r#"{"yearList":2024,"idList":7,"accountId":"999","bankId":"2010"}"#,
             "HTTP 404",
@@ -408,12 +470,14 @@ mod statements {
             assert!(!invoke().status.success());
         }
         metadata(dir, 7, "2024-02-01", "2024-02-29");
+        fs::write(dir.join("lastStatement"), "2024/7").unwrap();
         fs::write(
             dir.join("2024-7.pdf"),
             pdf("123", "2024-02-01 - 2024-02-29"),
         )
         .unwrap();
         assert!(!invoke().status.success());
+        assert_eq!(count(dir, "statement_metadata"), 0);
         assert_eq!(count(dir, "statement_attempts"), 0);
         assert_eq!(count(dir, "statement_unavailable"), 0);
         assert!(ok(replay(dir, "2024-03-03", "2024-01", &[])).contains("archived"));
@@ -423,6 +487,7 @@ mod statements {
         let h = home();
         let dir = h.path();
         metadata(dir, 5, "2024-02-01", "2024-02-29");
+        fs::write(dir.join("lastStatement"), "005").unwrap();
         let file = dir.join("2024-5.json");
         let original: serde_json::Value =
             serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
@@ -439,6 +504,10 @@ mod statements {
             fs::write(&file, bad.to_string()).unwrap();
             assert!(!replay(dir, "2024-03-03", "2024-02", &[]).status.success());
         }
+        // Even a full calendar month is insufficient if it is the wrong one.
+        metadata(dir, 5, "2024-01-01", "2024-01-31");
+        fs::write(dir.join("lastStatement"), "5/2024").unwrap();
+        assert!(!replay(dir, "2024-03-03", "2024-02", &[]).status.success());
         assert_eq!(count(dir, "statement_attempts"), 0);
         assert_eq!(count(dir, "statement_metadata"), 0);
         assert_eq!(count(dir, "statement_unavailable"), 0);

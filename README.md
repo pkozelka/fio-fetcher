@@ -149,16 +149,30 @@ and the per-account directory in backups.
 
 [Fio section 5.2.6](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=8)
 documents the read-only latest-statement request without specifying its
-response encoding. The client accepts explicit JSON `yearList` and `idList`
-at the top level or inside `accountStatement.info` as a lookup hint.
-This shape for the latest response is unconfirmed. A bare number,
-an unlabeled pair or an unknown encoding stops discovery without a PDF
-request. Diagnostics omit the response contents. There is no transaction
-cursor access.
+response encoding. The following are supported lookup hints, not a claim
+about the bank's wire format.
+
+- A plain positive number with one to three ASCII digits, including leading
+  zeros. The year for a single metadata lookup comes from the newest eligible
+  missing month. The number itself supplies no year.
+- A four-digit year and a one-to-three-digit number in either order. The
+  separator can be horizontal whitespace or one of `/`, `-`, `;`, `,`, `.`
+  with optional horizontal whitespace. Numeric text is limited to 32 bytes
+  after trimming outer ASCII whitespace.
+- JSON with explicit `yearList` and `idList` at the top level or inside
+  `accountStatement.info`.
+
+Any supplied year must equal the gap's calendar year. Ambiguous layouts,
+zero and extra components are rejected. There is no fallback sweep across
+numbers or years. Diagnostics omit the response contents. There is no
+transaction cursor access.
 
 The [official by-id JSON header](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=25)
 must confirm account, bank, year, official number and a full calendar month.
-Only verified mappings enter `statement_metadata`. A run makes at most one
+A matching number with a different period cannot authorize the target PDF.
+A verified later eligible month may be retained under its own dates as an
+anchor for a future run. No hint or lookup failure establishes absence.
+A run makes at most one
 latest lookup and one by-id JSON lookup before a possible PDF GET. For an
 older gap in a verified annual series, it can probe the preceding official
 number once per run using JSON. The resulting dates must match the gap
@@ -173,9 +187,14 @@ the same account, paths and month range on both runs.
 
 1. Add `--metadata-only` to the command above. Check for `verified` and the
    intended month. This run can restore legacy files but cannot request a PDF.
-   If the response shape is unsupported, stop. Review only the field names
-   and encoding through an approved private process. A verified association
-   between the official number and year is required to proceed.
+   If the layout is unsupported, stop. For a controlled follow-up, report
+   only the ordered widths of digit groups, literal separator types, any
+   surrounding whitespace or quoting, and whether a four-digit group
+   matches the requested year. For JSON, report only relevant field names
+   and types. Do not copy response values, account identifiers, URLs,
+   credentials or raw bodies. A structure alone cannot verify a statement.
+   The one-off `--statement-info` fallback still requires a successful
+   by-id check and needs no maintained catalog.
 2. Remove `--metadata-only`. Check for `archived`, an owner-only file with
    the expected prefix, and matching account and period in the original.
    A covered range or daily limit needs no additional request.

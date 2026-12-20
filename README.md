@@ -21,7 +21,7 @@ it in this repository. For the persistent local archive use:
 ```sh
 umask 077
 mkdir -p .data
-python3 scripts/fio_sync.py --account "$FIO_ACCOUNT" \
+fio-fetcher sync --account "$FIO_ACCOUNT" \
   --token-file "$FIO_TOKEN_FILE" --data-dir .data --jsonl
 ```
 
@@ -44,7 +44,7 @@ Exit 4 means part of the requested date range was outside the accessible
 window and has not been covered. No banking write endpoints are used.
 
 ```sh
-python3 -B -m unittest discover -s scripts -p 'test_fio_sync.py' -v
+cargo test --locked --test cli
 ```
 
 ## Importing an Internetbanking CSV
@@ -53,16 +53,96 @@ Keep the original file under the private data directory, with its bank-exported
 filename. Run:
 
 ```sh
-python3 scripts/fio_csv_import.py --data-dir .data --csv "$FIO_CSV" \
+fio-fetcher import-csv --data-dir .data --csv "$FIO_CSV" \
   --account "$FIO_ACCOUNT" --label "$FIO_LABEL"
 ```
 
 Rows live in `csv_movements` and retain their original fields and row numbers;
-`csv_sources` tracks their file checksum. Re-importing the same bytes adds no
+`csv_sources` tracks their file checksum. `csv_originals` retains exact source bytes for new imports and matching re-imports. Re-importing the same bytes adds no
 rows. Visually identical rows are preserved within an export. CSV rows are not
 treated as bank-identified API transactions, cannot prove date range coverage,
 and are not merged or deduplicated across separate CSV sources. Keep multiple
 potentially overlapping sources separate until they can be reconciled.
+
+## Private archive commands
+
+Use one directory and the original account spelling per account. A second
+zero-padded spelling in that directory is rejected. The private
+commands need no optional Cargo feature. The empty `filesystem` feature is
+retained for compatibility. Only Google storage needs `gdrive`. Local commands require Unix file permissions, system Europe/Prague zoneinfo and
+Rust 1.89 or newer to build. Each writer takes the same nonblocking
+`ACCOUNT.lock`. Sync and statement requests share the persistent 31-second
+interval. Run them sequentially. The legacy `fetch-account` storage backends
+have independent state and should never run concurrently on the same token.
+
+```sh
+fio-fetcher migrate --account "$FIO_ACCOUNT" --data-dir .data
+fio-fetcher export-jsonl --account "$FIO_ACCOUNT" --data-dir .data
+```
+
+Both commands work offline against an existing SQLite file. Opening an archive
+also migrates it automatically. Schema version 1 adds text columns for exact
+amount, currency, VS, SS, counter_account, counter_account_name, bank_code,
+message, comment and booking_date. The API table also has instruction_id.
+Missing data remains NULL. Use decimal arithmetic on amount strings.
+Movement IDs (22) are unique within each account. Instruction IDs (17) may
+repeat. The date comes from column 0 or CSV Datum. Currency comes only from
+14, even for old events whose envelope mistakenly copied 2. Columns 2, 3 and
+10 describe the counterparty, 5 and 6 are VS and SS, 16 and 25 remain
+separate. See the [Fio JSON example](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=27).
+
+Migration checks the account and bank in stored API period headers before
+binding a legacy database to its account. Migration retains event JSON, CSV fields, coverage and original response bytes.
+Changed windows retain their earlier bytes in `period_revisions`. JSONL
+contains API events ordered by date and movement ID, with corrected currency
+and string amounts. Archive commands never need the legacy TOML config.
+
+## Monthly statements
+
+Run `fio-fetcher statements --account "$FIO_ACCOUNT" --data-dir .data
+--catalog "$FIO_CATALOG" --token-file "$FIO_TOKEN_FILE"` once per monitored
+account. Install Poppler at `/usr/bin/pdftotext`. Supply a private JSON catalog
+(mode 0600) based on the issuer's list of statements. See the
+[synthetic example](examples/statement-catalog.json). Maintain this list
+as statements are issued. The [by-id endpoint](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=7)
+uses the annual statement number. Omit unknown months. Enter an
+`unavailable` reference only for explicit issuer confirmation of absence.
+Supply the issuer reference and confirmation date in the `unavailable` object.
+The operator verifies the evidence against the issuer. Free-form errors and
+HTTP statuses are rejected as absence entries. A subsequent issued number
+supersedes the absence. An empty transaction month, including December,
+says nothing about whether an official statement exists.
+
+The newest missing catalog entry is eligible from day 3 of the following
+month in Prague. A durable reservation limits attempts to one per account
+per local date, including crashes and errors. The parser checks PDF structure
+and requires a unique labeled account with /2010 and full calendar date range
+on page one. Unrecognized layouts fail closed. Original bytes are in
+`statements.original`. Inspect `statement_attempts` for retries and
+`statement_unavailable` for confirmed gaps. HTTP failures, including 404,
+never prove absence. See the [Fio error descriptions](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=54).
+A failed newest entry remains pending for the next day.
+
+For isolated testing, replace `--token-file` with `--response-file PATH` on
+sync or statements. This disables networking and consumes one local response.
+Use only a disposable private directory. Successful replays write real coverage
+or statement state there.
+
+## Cutover and rollback
+
+1. Build with `cargo build --release --locked` and run `cargo test --locked`.
+   Test the optional backend separately with `cargo test --locked --features gdrive`.
+2. With writers stopped, keep a consistent private backup of each archive
+   and its derived files. Rehearse migration twice on a copy. Check
+   `PRAGMA integrity_check`, row counts, date coverage, IDs, raw payloads,
+   and export ordering before authorizing any live runs.
+3. Compare the approved transaction and statement smoke tests with the bank
+   records, including the PDF header and exact original bytes. Only then change
+   the scheduled command. The new sync and CSV commands accept the old flags.
+4. For rollback, stop new writers, preserve any post-cutover data separately,
+   and restore the complete pre-migration snapshot with the prior executable
+   and schedule. The old positional inserts are incompatible with added columns.
+   Reconcile newer data before resuming.
 
 ## Installation
 
@@ -88,17 +168,17 @@ cargo install --git https://github.com/pkozelka/fio-fetcher.git --features gdriv
 
 ## Prerequisites
 
-- A FIO Banka API token (available in your FIO internet banking under Settings → API)
+- For live access, a FIO Banka API token (available in your FIO internet banking under Settings → API)
 - For Google Sheets storage: a Google Workspace service account JSON key file
 
 ## Configuration
 
 ### Single account (CLI flags)
 
-Pass the token directly:
+Prefer a private config entry or the environment. Avoid credentials in process arguments.
 
 ```bash
-fio-fetcher fetch-account 2301234567 --token YOUR_FIO_TOKEN --from-date 2024-01-01
+fio-fetcher fetch-account 2301234567 --from-date 2024-01-01
 ```
 
 ### Multi-account config file
@@ -141,7 +221,6 @@ fio-fetcher fetch-account 2301234567
 
 ```bash
 fio-fetcher fetch-account 2301234567 \
-  --token YOUR_TOKEN \
   --from-date 2024-01-01 \
   --to-date 2024-12-31 \
   --message-dir ./transactions
@@ -151,17 +230,15 @@ fio-fetcher fetch-account 2301234567 \
 
 ```bash
 fio-fetcher fetch-account 2301234567 \
-  --token YOUR_TOKEN \
   --from-date auto
 ```
 
-The `auto` start date scans existing JSONL files to find the latest transaction date and only fetches transactions after that date.
+The `auto` start date includes the latest stored date and skips known movement IDs.
 
 ### Fetch with Google Sheets storage
 
 ```bash
 fio-fetcher fetch-account 2301234567 \
-  --token YOUR_TOKEN \
   --from-date auto \
   --storage gdrive \
   --gdrive-credentials ./google-credentials.json \
@@ -171,7 +248,7 @@ fio-fetcher fetch-account 2301234567 \
 ### JSON output
 
 ```bash
-fio-fetcher fetch-account 2301234567 --token TOKEN --json
+fio-fetcher fetch-account 2301234567 --json
 ```
 
 ### List configured accounts
@@ -232,9 +309,7 @@ The FIO Banka REST API (v1) provides read-only access to account transactions.
 | Endpoint | Purpose |
 |----------|---------|
 | `periods/{token}/{from}/{to}/transactions.json` | Transactions by date range |
-| `last/{token}/transactions.json` | Transactions since last download marker |
-| `set-last-id/{token}/{id}` | Set last downloaded ID pointer |
-| `set-last-date/{token}/{yyyy-mm-dd}` | Set last downloaded date pointer |
+| `by-id/{token}/{year}/{id}/transactions.pdf` | Original official statement |
 
 - **Base URL**: `https://fioapi.fio.cz/v1/rest/`
 - **Token**: 64-character string, per-account, available in FIO internet banking
@@ -244,11 +319,11 @@ The FIO Banka REST API (v1) provides read-only access to account transactions.
 
 ```bash
 make build           # Build release binary
-make test            # Run tests
+make test            # Run local tests
 make check           # Run clippy
 make clean           # Clean build artifacts
 make install         # Install to ~/.local/bin/
-make build-gdrive    # Build with Google Sheets support
+cargo build --features gdrive
 ```
 
 ## License

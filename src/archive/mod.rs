@@ -1,6 +1,7 @@
 //! Private SQLite archive. Every command holds the same advisory lock as the old writer.
 mod bank;
 mod import;
+mod pdf;
 mod statements;
 mod sync;
 
@@ -53,6 +54,16 @@ fn private_file(path: &Path, create: bool) -> Result<File> {
     );
     Ok(f)
 }
+fn reject_symlink_components(path: &Path) -> Result<()> {
+    for component in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        ensure!(
+            !component.symlink_metadata()?.is_symlink(),
+            "Unsafe archive directory"
+        );
+    }
+    Ok(())
+}
+
 impl Local {
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -61,6 +72,7 @@ impl Local {
                 && !self.account.trim_start_matches('0').is_empty(),
             "Invalid account number"
         );
+        reject_symlink_components(&self.data_dir)?;
         let m = self.data_dir.symlink_metadata()?;
         ensure!(
             m.is_dir() && private(&m),

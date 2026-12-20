@@ -272,175 +272,363 @@ mod statements {
         .unwrap();
         document.into_bytes()
     }
+    fn replay(dir: &Path, day: &str, first: &str, extra: &[&str]) -> Output {
+        let mut args = vec![
+            "--as-of",
+            day,
+            "--from-month",
+            first,
+            "--response-file",
+            dir.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        run(dir, "statements", &args)
+    }
+    fn account_dir(dir: &Path) -> std::path::PathBuf {
+        let path = dir.join("123");
+        fs::create_dir(&path).unwrap();
+        private(&path, 0o700);
+        path
+    }
+    fn metadata(dir: &Path, number: u32, start: &str, end: &str) {
+        let year = start[..4].parse::<i32>().unwrap();
+        fs::write(
+            dir.join("lastStatement"),
+            serde_json::json!({"yearList":year,"idList":number}).to_string(),
+        )
+        .unwrap();
+        let body = serde_json::json!({"accountStatement":{"info":{"bankId":"2010","accountId":"00123","yearList":year,"idList":number,"dateStart":start,"dateEnd":end},"transactionList":null}});
+        fs::write(dir.join(format!("{year}-{number}.json")), body.to_string()).unwrap();
+    }
+    fn count(dir: &Path, table: &str) -> usize {
+        let db = Connection::open(dir.join("123.sqlite")).unwrap();
+        db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
     #[test]
-    fn monthly_originals() {
+    fn existing_prefix_is_authoritative_without_sqlite() {
         let h = home();
         let dir = h.path();
-        let catalog = dir.join("catalog.json");
-        fs::write(&catalog,r#"{"account":"123","months":[{"month":"2023-10","number":8},{"month":"2024-01","unavailable":{"issuer_reference":"Synthetic A","confirmed_on":"2024-02-05"}},{"month":"2023-12","number":9}]}"#).unwrap();
-        private(&catalog, 0o600);
-        let path = dir.join("statement.pdf");
-        let invoke = || {
-            run(
-                dir,
-                "statements",
-                &[
-                    "--catalog",
-                    catalog.to_str().unwrap(),
-                    "--response-file",
-                    path.to_str().unwrap(),
-                ],
-            )
-        };
+        let files = account_dir(dir);
+        let original = pdf("00123", "01.12.2023 - 31.12.2023");
+        fs::write(files.join("2023-12-existing arbitrary name.pdf"), &original).unwrap();
+        assert!(ok(replay(dir, "2024-01-03", "2023-12", &[])).contains("covered"));
+        assert_eq!(count(dir, "statement_attempts"), 0);
+        assert_eq!(count(dir, "statements"), 0);
+        assert_eq!(fs::read_dir(files).unwrap().count(), 1);
+    }
+    #[test]
+    fn invalid_borrowed_partial_and_unsafe_files_do_not_count() {
+        use std::os::unix::fs::symlink;
+        let h = home();
+        let dir = h.path();
+        let files = account_dir(dir);
         let original = pdf("123", "01.12.2023 - 31.12.2023");
-        fs::write(&path, &original).unwrap();
-        assert!(ok(invoke()).contains("2023-12-01"));
-        let db = Connection::open(dir.join("123.sqlite")).unwrap();
-        let another_day = || db.execute("DELETE FROM statement_attempts", []).unwrap();
-        assert_eq!(
-            db.query_row("SELECT original FROM statements WHERE number=9", [], |r| {
-                r.get::<_, Vec<u8>>(0)
-            })
-            .unwrap(),
-            original
-        );
-        fs::remove_file(&path).unwrap();
-        assert!(ok(invoke()).contains("false"));
-        assert_eq!(another_day(), 1);
-        for (data, status) in [
-            (original, "unverified"),
-            (pdf("999", "2023-10-01 - 2023-10-31"), "unverified"),
-            (b"%PDF-1.4\ninvalid\n%%EOF".to_vec(), "malformed"),
-            (b"<html>not available</html>".to_vec(), "malformed"),
+        for name in [
+            "other.pdf",
+            "2023-12-incomplete.pdf.part",
+            "2023-11-wrong-name.pdf",
         ] {
-            fs::write(&path, data).unwrap();
+            fs::write(files.join(name), &original).unwrap();
+        }
+        let collision = files.join("2023-12-fio-9.pdf");
+        fs::write(&collision, b"%PDF-1.4\nbroken\n%%EOF").unwrap();
+        fs::write(
+            files.join("2023-12-other.pdf"),
+            pdf("999", "2023-12-01 - 2023-12-31"),
+        )
+        .unwrap();
+        fs::write(
+            files.join("2023-12-wrong.pdf"),
+            pdf("123", "2023-12-01 - 2023-12-30"),
+        )
+        .unwrap();
+        symlink(files.join("other.pdf"), files.join("2023-12-link.pdf")).unwrap();
+        fs::hard_link(files.join("other.pdf"), files.join("2023-12-hardlink.pdf")).unwrap();
+        metadata(dir, 9, "2023-12-01", "2023-12-31");
+        fs::write(dir.join("2023-9.pdf"), &original).unwrap();
+        let invoke = || replay(dir, "2024-01-03", "2023-12", &[]);
+        assert!(ok(invoke()).contains("archived"));
+        let saved = files.join("2023-12-fio-9-1.pdf");
+        assert_eq!(fs::read(&saved).unwrap(), original);
+        assert_eq!(
+            fs::metadata(&saved).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read(collision).unwrap(), b"%PDF-1.4\nbroken\n%%EOF");
+        fs::remove_file(dir.join("2023-9.pdf")).unwrap();
+        assert!(ok(invoke()).contains("covered"));
+        assert_eq!(count(dir, "statement_attempts"), 1);
+        assert_eq!(fs::read_dir(files).unwrap().count(), 9);
+    }
+    #[test]
+    fn day_three_and_newest_first_then_previous_number() {
+        let h = home();
+        let dir = h.path();
+        metadata(dir, 9, "2023-12-01", "2023-12-31");
+        fs::write(
+            dir.join("2023-9.pdf"),
+            pdf("123", "2023-12-01 - 2023-12-31"),
+        )
+        .unwrap();
+        assert!(ok(replay(dir, "2024-01-02", "2023-12", &[])).contains("covered"));
+        assert_eq!(count(dir, "statement_metadata"), 0);
+        assert!(
+            ok(replay(dir, "2024-01-03", "2023-11", &["--metadata-only"])).contains("verified")
+        );
+        assert_eq!(count(dir, "statement_attempts"), 0);
+        fs::remove_file(dir.join("lastStatement")).unwrap();
+        assert!(ok(replay(dir, "2024-01-03", "2023-11", &[])).contains("2023-12-01"));
+        assert!(ok(replay(dir, "2024-01-03", "2023-11", &[])).contains("daily_limit"));
+        metadata(dir, 8, "2023-11-01", "2023-11-30");
+        fs::remove_file(dir.join("lastStatement")).unwrap();
+        fs::write(
+            dir.join("2023-8.pdf"),
+            pdf("123", "2023-11-01 - 2023-11-30"),
+        )
+        .unwrap();
+        assert!(ok(replay(dir, "2024-01-04", "2023-11", &[])).contains("2023-11-01"));
+        assert_eq!(count(dir, "statement_attempts"), 2);
+    }
+    #[test]
+    fn no_early_pdf_or_unverified_year() {
+        let h = home();
+        let dir = h.path();
+        let invoke = || replay(dir, "2024-03-02", "2024-01", &[]);
+        for raw in [
+            "7",
+            "2024/7",
+            r#"{"idList":7}"#,
+            r#"{"yearList":2024,"idList":7,"accountId":"999","bankId":"2010"}"#,
+            "HTTP 404",
+            "rate limited",
+            "timeout",
+        ] {
+            fs::write(dir.join("lastStatement"), raw).unwrap();
             assert!(!invoke().status.success());
+        }
+        metadata(dir, 7, "2024-02-01", "2024-02-29");
+        fs::write(
+            dir.join("2024-7.pdf"),
+            pdf("123", "2024-02-01 - 2024-02-29"),
+        )
+        .unwrap();
+        assert!(!invoke().status.success());
+        assert_eq!(count(dir, "statement_attempts"), 0);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+        assert!(ok(replay(dir, "2024-03-03", "2024-01", &[])).contains("archived"));
+    }
+    #[test]
+    fn incorrect_by_id_headers_never_authorize_pdf() {
+        let h = home();
+        let dir = h.path();
+        metadata(dir, 5, "2024-02-01", "2024-02-29");
+        let file = dir.join("2024-5.json");
+        let original: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for (field, val) in [
+            ("accountId", "999"),
+            ("bankId", "1234"),
+            ("yearList", "2023"),
+            ("idList", "2"),
+            ("dateStart", "2024-02-02"),
+            ("dateEnd", "2024-02-28"),
+        ] {
+            let mut bad = original.clone();
+            bad["accountStatement"]["info"][field] = val.into();
+            fs::write(&file, bad.to_string()).unwrap();
+            assert!(!replay(dir, "2024-03-03", "2024-02", &[]).status.success());
+        }
+        assert_eq!(count(dir, "statement_attempts"), 0);
+        assert_eq!(count(dir, "statement_metadata"), 0);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+    }
+    #[test]
+    fn failed_attempts_retry_only_next_day_and_never_prove_absence() {
+        let h = home();
+        let dir = h.path();
+        metadata(dir, 7, "2024-02-01", "2024-02-29");
+        let file = dir.join("2024-7.pdf");
+        for (day, data, status) in [
+            ("2024-03-03", None, "transient"),
+            ("2024-03-04", Some(b"HTTP 404".to_vec()), "malformed"),
+            (
+                "2024-03-05",
+                Some(pdf("999", "2024-02-01 - 2024-02-29")),
+                "unverified",
+            ),
+            (
+                "2024-03-06",
+                Some(pdf("123", "2024-02-01 - 2024-02-28")),
+                "unverified",
+            ),
+        ] {
+            if let Some(data) = data {
+                fs::write(&file, data).unwrap();
+            }
+            assert!(!replay(dir, day, "2024-02", &[]).status.success());
+            let db = Connection::open(dir.join("123.sqlite")).unwrap();
             assert_eq!(
                 db.query_row(
-                    "SELECT outcome FROM statement_attempts WHERE month='2023-10-01'",
-                    [],
+                    "SELECT outcome FROM statement_attempts WHERE day=?",
+                    [day],
                     |r| r.get::<_, String>(0)
                 )
                 .unwrap(),
                 status
             );
-            assert!(ok(invoke()).contains("false"));
-            assert_eq!(another_day(), 1);
+            assert!(ok(replay(dir, day, "2024-02", &[])).contains("daily_limit"));
+            assert_eq!(count(dir, "statement_unavailable"), 0);
+            assert_eq!(fs::read_dir(dir.join("123")).unwrap().count(), 0);
         }
-        fs::write(&path, pdf("123", "2023-10-01 - 2023-10-31")).unwrap();
-        ok(invoke());
-        assert_eq!(another_day(), 1);
-        assert!(ok(invoke()).contains("false"));
+        fs::write(&file, pdf("123", "2024-02-01 - 2024-02-29")).unwrap();
+        assert!(ok(replay(dir, "2024-03-07", "2024-02", &[])).contains("archived"));
+    }
+    #[test]
+    fn legacy_bytes_and_pending_publication_recover_offline() {
+        let h = home();
+        let dir = h.path();
+        let invoke = || replay(dir, "2024-01-03", "2023-12", &[]);
+        let db = Connection::open(dir.join("123.sqlite")).unwrap();
+        private(&dir.join("123.sqlite"), 0o600);
+        db.execute_batch("CREATE TABLE statements(month TEXT PRIMARY KEY, number INTEGER NOT NULL, original BLOB NOT NULL, archived_day TEXT NOT NULL);
+        CREATE TABLE statement_attempts(day TEXT PRIMARY KEY,month TEXT NOT NULL,number INTEGER NOT NULL,outcome TEXT NOT NULL);
+        INSERT INTO statement_attempts VALUES('2024-01-03','2023-12-01',6,'pending');").unwrap();
+        let bytes = pdf("123", "2023-12-01 - 2023-12-31");
+        db.execute(
+            "INSERT INTO statements VALUES('2023-12-01',6,?,'2024-01-03')",
+            [&bytes],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert!(ok(invoke()).contains("covered"));
+            let file = dir.join("123/2023-12-fio-6.pdf");
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+            fs::remove_file(file).unwrap();
+        }
         assert_eq!(
-            db.query_row("SELECT count(*) FROM statements", [], |r| r
-                .get::<_, usize>(0))
+            db.query_row("SELECT original FROM statements", [], |r| r
+                .get::<_, Vec<u8>>(0))
                 .unwrap(),
-            2
+            bytes
         );
         assert_eq!(
-            db.query_row("SELECT count(*) FROM statement_unavailable", [], |r| r
-                .get::<_, usize>(0))
+            db.query_row("SELECT outcome FROM statement_attempts", [], |r| r
+                .get::<_, String>(0))
                 .unwrap(),
-            1
+            "archived"
         );
+    }
+    #[test]
+    fn only_dated_issuer_absence_skips_a_month() {
+        let h = home();
+        let dir = h.path();
+        let invoke = || replay(dir, "2024-01-04", "2023-12", &[]);
+        assert!(!invoke().status.success());
+        let db = Connection::open(dir.join("123.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO statement_unavailable VALUES('2023-12-01','HTTP 404','2024-01-03')",
+            [],
+        )
+        .unwrap();
+        assert!(!invoke().status.success());
+        db.execute(
+            "UPDATE statement_unavailable SET evidence=?",
+            [r#"{"issuer_reference":"Synthetic A","confirmed_on":"2024-01-02"}"#],
+        )
+        .unwrap();
+        assert!(ok(invoke()).contains("covered"));
+        assert_eq!(count(dir, "statement_attempts"), 0);
+    }
+    #[test]
+    fn isolated_pdf_directory_and_verified_older_year_hint() {
+        let h = home();
+        let dir = h.path();
+        let files = dir.join("dedicated");
+        fs::create_dir(&files).unwrap();
+        private(&files, 0o700);
+        let info = dir.join("issuer.json");
+        metadata(dir, 3, "2023-12-01", "2023-12-31");
+        fs::rename(dir.join("2023-3.json"), &info).unwrap();
+        private(&info, 0o600);
+        fs::remove_file(dir.join("lastStatement")).unwrap();
+        let invoke = || {
+            replay(
+                dir,
+                "2024-01-03",
+                "2023-12",
+                &[
+                    "--statement-info",
+                    info.to_str().unwrap(),
+                    "--pdf-dir",
+                    files.to_str().unwrap(),
+                ],
+            )
+        };
+        // A local hint alone cannot authorize a PDF. Recheck by-id first.
+        assert!(!invoke().status.success());
+        assert_eq!(count(dir, "statement_attempts"), 0);
+        fs::copy(&info, dir.join("2023-3.json")).unwrap();
+        fs::write(
+            dir.join("2023-3.pdf"),
+            pdf("123", "01.12.2023 - 31.12.2023"),
+        )
+        .unwrap();
+        assert!(ok(invoke()).contains("archived"));
+        assert!(files.join("2023-12-fio-3.pdf").is_file());
+        assert!(!dir.join("123").exists());
+    }
+    #[test]
+    fn no_cross_year_guess_or_automatic_absence() {
+        let h = home();
+        let dir = h.path();
+        let files = account_dir(dir);
+        fs::write(
+            files.join("2024-01-local.pdf"),
+            pdf("123", "2024-01-01 - 2024-01-31"),
+        )
+        .unwrap();
+        metadata(dir, 1, "2024-01-01", "2024-01-31");
+        let invoke = || replay(dir, "2024-02-03", "2023-12", &[]);
+        assert!(!invoke().status.success());
+        fs::remove_file(dir.join("lastStatement")).unwrap();
+        assert!(!invoke().status.success());
+        assert_eq!(count(dir, "statement_attempts"), 0);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
     }
 
     #[test]
-    fn account_alias_cannot_bypass_lock_or_daily_budget() {
+    fn account_alias_and_unsafe_directory() {
         let h = home();
         let dir = h.path();
         let lock_path = dir.join("123.lock");
         let lock = fs::File::create(&lock_path).unwrap();
         private(&lock_path, 0o600);
         lock.lock().unwrap();
-        let catalog = dir.join("catalog.json");
-        fs::write(&catalog, r#"{"account":"00123","months":[]}"#).unwrap();
-        private(&catalog, 0o600);
         let invoke = || {
             Command::new(env!("CARGO_BIN_EXE_fio-fetcher"))
                 .env_clear()
                 .env("HOME", dir)
-                .args(["statements", "--account", "00123", "--catalog"])
-                .arg(&catalog)
-                .arg("--data-dir")
+                .args(["statements", "--account", "00123", "--data-dir"])
                 .arg(dir)
-                .args(["--response-file", "unused"])
+                .args([
+                    "--response-file",
+                    "unused",
+                    "--as-of",
+                    "2024-01-02",
+                    "--from-month",
+                    "2023-12",
+                ])
                 .output()
                 .unwrap()
         };
         assert!(!invoke().status.success());
         drop(lock);
-        ok(invoke());
-        assert!(dir.join("00123.sqlite").exists());
-        fs::write(&catalog, r#"{"account":"123","months":[]}"#).unwrap();
-        assert!(
-            !run(
-                dir,
-                "statements",
-                &[
-                    "--catalog",
-                    catalog.to_str().unwrap(),
-                    "--response-file",
-                    "unused"
-                ]
-            )
-            .status
-            .success()
-        );
-        assert!(!dir.join("123.sqlite").exists());
-    }
-
-    #[test]
-    fn no_negative_cache_from_errors() {
-        let h = home();
-        let dir = h.path();
-        let catalog = dir.join("catalog.json");
-        let invoke = || {
-            run(
-                dir,
-                "statements",
-                &[
-                    "--catalog",
-                    catalog.to_str().unwrap(),
-                    "--response-file",
-                    dir.join("absent").to_str().unwrap(),
-                ],
-            )
-        };
-        for absence in [
-            r#""HTTP 404""#,
-            r#"{"issuer_reference":" ","confirmed_on":"2024-01-03"}"#,
-            r#"{"issuer_reference":"synthetic","confirmed_on":"2023-12-10"}"#,
-        ] {
-            fs::write(
-            &catalog,
-            format!(
-                r#"{{"account":"123","months":[{{"month":"2023-12","unavailable":{absence}}}]}}"#
-            ),
-        )
-        .unwrap();
-            private(&catalog, 0o600);
-            assert!(!invoke().status.success());
-        }
-        fs::write(
-            &catalog,
-            r#"{"account":"123","months":[{"month":"2023-12","number":9}]}"#,
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(dir, dir.join("00123")).unwrap();
         assert!(!invoke().status.success());
-        assert!(ok(invoke()).contains("false"));
-        let db = Connection::open(dir.join("123.sqlite")).unwrap();
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM statement_unavailable", [], |r| r
-                .get::<_, u32>(0))
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            db.query_row("SELECT outcome FROM statement_attempts", [], |r| r
-                .get::<_, String>(0))
-                .unwrap(),
-            "transient"
-        );
+        fs::remove_file(dir.join("00123")).unwrap();
+        ok(invoke());
+        assert!(!replay(dir, "2024-01-02", "2023-12", &[]).status.success());
+        assert!(!dir.join("123.sqlite").exists());
     }
 }

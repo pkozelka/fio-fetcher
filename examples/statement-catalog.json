@@ -1,8 +1,0 @@
-{
-  "account": "123",
-  "months": [
-    {"month": "2023-10", "number": 8},
-    {"month": "2023-11", "unavailable": {"issuer_reference": "Synthetic A", "confirmed_on": "2023-12-05"}},
-    {"month": "2023-12", "number": 9}
-  ]
-}

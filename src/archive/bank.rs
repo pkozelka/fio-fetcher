@@ -10,7 +10,7 @@ pub struct Source {
     /// Owner-held read-only Fio credential.
     #[arg(long)]
     token_file: Option<PathBuf>,
-    /// Offline replay of one response. Never reads a token or contacts the bank.
+    /// Offline replay. Supply a JSON file for sync or a fixture directory for statements.
     #[arg(long)]
     response_file: Option<PathBuf>,
 }
@@ -19,7 +19,7 @@ pub fn today() -> Result<Date> {
     crate::client::api::prague_date(Utc::now().timestamp_millis())
         .context("Europe/Prague zoneinfo required")
 }
-fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
+pub(super) fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     reader
         .take(limit + 1)
@@ -57,6 +57,8 @@ fn token(path: &Path) -> Result<String> {
 }
 pub enum Request {
     Period(Date, Date),
+    LastStatement,
+    StatementInfo(i32, u32),
     Statement(i32, u32),
 }
 pub fn status_error(status: u16) -> &'static str {
@@ -78,6 +80,32 @@ fn delay(last: f64, time: f64) -> Result<Duration> {
     );
     Ok(Duration::from_secs_f64((last + 31.0 - time).max(0.0)))
 }
+// Called under the account writer lock before every live request, even
+// metadata reads. A network failure must not refund the rate-limit slot.
+fn reserve(
+    db: &Connection,
+    clock: impl Fn() -> f64,
+    wait: impl FnOnce(Duration),
+    before: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let last: Option<String> = db
+        .query_row(
+            "SELECT value FROM state WHERE key='last_request'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(last) = last {
+        wait(delay(last.parse()?, clock())?)
+    }
+    before()?;
+    db.execute(
+        "INSERT OR REPLACE INTO state VALUES('last_request',?)",
+        [clock().to_string()],
+    )?;
+    Ok(())
+}
+
 impl Source {
     pub fn offline(&self) -> bool {
         self.response_file.is_some()
@@ -91,33 +119,38 @@ impl Source {
         const LIMIT: u64 = 128 * 1024 * 1024;
         if let Some(path) = &self.response_file {
             before()?;
-            return read_limited(File::open(path)?, LIMIT);
+            let file = match request {
+                Request::Period(..) => path.clone(),
+                Request::LastStatement => path.join("lastStatement"),
+                Request::StatementInfo(year, id) => path.join(format!("{year}-{id}.json")),
+                Request::Statement(year, id) => path.join(format!("{year}-{id}.pdf")),
+            };
+            let f = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(file)?;
+            ensure!(
+                f.metadata()?.is_file(),
+                "Expected a regular offline response"
+            );
+            return read_limited(f, LIMIT);
         }
         let secret = token(self.token_file.as_ref().context("Missing credential")?)?;
         let suffix = match request {
             Request::Period(a, b) => format!("periods/{secret}/{a}/{b}/transactions.json"),
+            Request::LastStatement => format!("lastStatement/{secret}/statement"),
+            Request::StatementInfo(year, id) => {
+                format!("by-id/{secret}/{year}/{id}/transactions.json")
+            }
             Request::Statement(year, id) => format!("by-id/{secret}/{year}/{id}/transactions.pdf"),
         };
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(40))
             .build()?;
-        let last: Option<String> = db
-            .query_row(
-                "SELECT value FROM state WHERE key='last_request'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(last) = last {
-            std::thread::sleep(delay(last.parse()?, now())?)
-        }
-        before()?;
-        db.execute(
-            "INSERT OR REPLACE INTO state VALUES('last_request',?)",
-            [now().to_string()],
-        )?;
+        reserve(db, now, std::thread::sleep, before)?;
         let response = client
             .get(format!("https://fioapi.fio.cz/v1/rest/{suffix}"))
             .send()
@@ -132,6 +165,35 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn persisted_request_spacing() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE state(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+            .unwrap();
+        let clock = std::cell::Cell::new(100.0);
+        for expected in [100.0, 131.0, 162.0] {
+            reserve(
+                &db,
+                || clock.get(),
+                |d| clock.set(clock.get() + d.as_secs_f64()),
+                || Ok(()),
+            )
+            .unwrap();
+            assert_eq!(clock.get(), expected);
+            clock.set(clock.get() + 0.5);
+        }
+        let failed = reserve(&db, || clock.get(), |_| {}, || anyhow::bail!("day changed"));
+        assert!(failed.is_err());
+        assert_eq!(
+            db.query_row(
+                "SELECT value FROM state WHERE key='last_request'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "162"
+        );
+    }
     #[test]
     fn rate_and_status() {
         assert_eq!(delay(90.5, 91.0).unwrap().as_millis(), 30500);

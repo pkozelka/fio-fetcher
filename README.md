@@ -99,34 +99,92 @@ and string amounts. Archive commands never need the legacy TOML config.
 
 ## Monthly statements
 
-Run `fio-fetcher statements --account "$FIO_ACCOUNT" --data-dir .data
---catalog "$FIO_CATALOG" --token-file "$FIO_TOKEN_FILE"` once per monitored
-account. Install Poppler at `/usr/bin/pdftotext`. Supply a private JSON catalog
-(mode 0600) based on the issuer's list of statements. See the
-[synthetic example](examples/statement-catalog.json). Maintain this list
-as statements are issued. The [by-id endpoint](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=7)
-uses the annual statement number. Omit unknown months. Enter an
-`unavailable` reference only for explicit issuer confirmation of absence.
-Supply the issuer reference and confirmation date in the `unavailable` object.
-The operator verifies the evidence against the issuer. Free-form errors and
-HTTP statuses are rejected as absence entries. A subsequent issued number
-supersedes the absence. An empty transaction month, including December,
-says nothing about whether an official statement exists.
+Run once per monitored account with the same private data directory used by
+sync. No manually maintained list is needed.
 
-The newest missing catalog entry is eligible from day 3 of the following
-month in Prague. A durable reservation limits attempts to one per account
-per local date, including crashes and errors. The parser checks PDF structure
-and requires a unique labeled account with /2010 and full calendar date range
-on page one. Unrecognized layouts fail closed. Original bytes are in
-`statements.original`. Inspect `statement_attempts` for retries and
-`statement_unavailable` for confirmed gaps. HTTP failures, including 404,
-never prove absence. See the [Fio error descriptions](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=54).
-A failed newest entry remains pending for the next day.
+```sh
+fio-fetcher statements --account "$FIO_ACCOUNT" --data-dir .data \
+  --token-file "$FIO_TOKEN_FILE" --from-month YYYY-MM
+```
 
-For isolated testing, replace `--token-file` with `--response-file PATH` on
-sync or statements. This disables networking and consumes one local response.
-Use only a disposable private directory. Successful replays write real coverage
-or statement state there.
+Set `--from-month` to the earliest desired month (inclusive, default 1990-01).
+The default PDF directory is `DATA_DIR/ACCOUNT/`. For a pre-existing archive,
+supply `--pdf-dir PATH` pointing directly at the owner-only directory for
+that account. Keep both paths consistent between runs. Poppler must be
+available at `/usr/bin/pdftotext`.
+
+### Coverage and recovery
+
+The PDF directory is the inventory. Only direct, regular, owner-held,
+single-link files named `YYYY-MM-*.pdf` are considered. Files writable by
+others and symlinks are ignored. The PDF parser must find a unique labeled
+account with bank code 2010 and the exact first and last days of the month
+on page one. Unrecognized layouts cannot establish coverage. Existing
+verified files count without a database row and are never renamed.
+
+The scan starts with the newest eligible month. December becomes eligible
+on January 3 in Europe/Prague even if there were no transactions. On days
+1 and 2, the latest eligible month is two months back. A missing file is
+a candidate. Only previously documented, dated issuer confirmations in
+`statement_unavailable` can skip a missing month. A verified file supersedes
+a conflicting absence. No HTTP status, empty period, invalid document,
+discovery failure or skipped statement number establishes absence.
+
+The account lock covers scanning, requests and publication. A reservation in
+`statement_attempts` precedes the PDF GET. Even a failed request or crash
+uses that Prague day's one PDF attempt. Metadata reads do not consume it.
+A failed candidate stays eligible on a later day. All live requests share
+sync's persistent 31-second spacing. Use a single archive per token.
+
+After validation, SQLite retains the original response bytes as a recovery
+copy in `statements.original`. The writer syncs a private temporary file and
+publishes it without replacement as `YYYY-MM-fio-N.pdf`, adding a numeric
+suffix on collision. After interruption or loss of the file, the next scan
+revalidates and restores the saved bytes locally, including pre-upgrade
+originals. A file already published resolves an interrupted reservation.
+An invalid recovery copy stops the run for review. Keep both the database
+and the per-account directory in backups.
+
+### Discovery and isolated live checks
+
+[Fio section 5.2.6](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=8)
+documents the read-only latest-statement request without specifying its
+response encoding. The client accepts explicit JSON `yearList` and `idList`
+at the top level or inside `accountStatement.info` as a lookup hint.
+This shape for the latest response is unconfirmed. A bare number,
+an unlabeled pair or an unknown encoding stops discovery without a PDF
+request. Diagnostics omit the response contents. There is no transaction
+cursor access.
+
+The [official by-id JSON header](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=25)
+must confirm account, bank, year, official number and a full calendar month.
+Only verified mappings enter `statement_metadata`. A run makes at most one
+latest lookup and one by-id JSON lookup before a possible PDF GET. For an
+older gap in a verified annual series, it can probe the preceding official
+number once per run using JSON. The resulting dates must match the gap
+before any PDF GET. Discovery never decrements across years or equates
+numbers with months. If the year or number remains unresolved, an optional
+`--statement-info PATH` can supply a private official by-id JSON response
+for that exact month. The client independently rechecks it with the bank.
+An unresolved newest gap blocks older PDF downloads.
+
+For two authorized isolated checks, use one disposable private archive and
+the same account, paths and month range on both runs.
+
+1. Add `--metadata-only` to the command above. Check for `verified` and the
+   intended month. This run can restore legacy files but cannot request a PDF.
+   If the response shape is unsupported, stop. Review only the field names
+   and encoding through an approved private process. A verified association
+   between the official number and year is required to proceed.
+2. Remove `--metadata-only`. Check for `archived`, an owner-only file with
+   the expected prefix, and matching account and period in the original.
+   A covered range or daily limit needs no additional request.
+
+For offline testing, replace `--token-file` with `--response-file PATH`.
+Sync takes one JSON file. Statements takes a fixture directory containing
+`lastStatement`, `YEAR-N.json` and `YEAR-N.pdf` as needed, where N is the
+official number. Only this offline mode permits `--as-of YYYY-MM-DD` on
+statements. Use disposable storage because replays write archive state.
 
 ## Cutover and rollback
 
@@ -309,6 +367,8 @@ The FIO Banka REST API (v1) provides read-only access to account transactions.
 | Endpoint | Purpose |
 |----------|---------|
 | `periods/{token}/{from}/{to}/transactions.json` | Transactions by date range |
+| `lastStatement/{token}/statement` | Latest official statement identity hint |
+| `by-id/{token}/{year}/{id}/transactions.json` | Official statement header verification |
 | `by-id/{token}/{year}/{id}/transactions.pdf` | Original official statement |
 
 - **Base URL**: `https://fioapi.fio.cz/v1/rest/`

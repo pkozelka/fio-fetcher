@@ -648,6 +648,189 @@ mod statements {
         assert!(!dir.join("123").exists());
     }
     #[test]
+    fn earlier_explicit_latest_expires_and_new_issuance_wins() {
+        let h = home();
+        let dir = h.path();
+        metadata(dir, 7, "2022-12-01", "2022-12-31");
+        fs::write(dir.join("lastStatement"), "007/2022\r\n").unwrap();
+        let invoke = |day: &str, args: &[&str]| replay(dir, day, "2022-12", args);
+        let result = ok(invoke("2025-02-03", &["--metadata-only"]));
+        assert!(result.contains("verified") && result.contains("2022-12-01"));
+        assert_eq!(count(dir, "statement_attempts"), 0);
+        let db = Connection::open(dir.join("123.sqlite")).unwrap();
+        db.query_row(
+            "SELECT 1 FROM statement_latest WHERE observed_day='2025-02-03'
+            AND month='2022-12-01' AND year=2022 AND number=7
+            AND source='fixture:lastStatement+by-id'",
+            [],
+            |_| Ok(()),
+        )
+        .unwrap();
+        fs::remove_file(dir.join("lastStatement")).unwrap();
+        fs::remove_file(dir.join("2022-7.json")).unwrap();
+        let original = pdf("123", "2022-12-01 - 2022-12-31");
+        fs::write(dir.join("2022-7.pdf"), &original).unwrap();
+        assert!(ok(invoke("2025-02-03", &[])).contains("archived"));
+        assert!(ok(invoke("2025-02-03", &[])).contains("daily_limit"));
+        // Yesterday's observation is retained for audit only. An unavailable
+        // latest endpoint cannot extend it into today.
+        assert!(!invoke("2025-02-04", &[]).status.success());
+        assert_eq!(count(dir, "statement_attempts"), 1);
+        metadata(dir, 2, "2025-01-01", "2025-01-31");
+        fs::write(
+            dir.join("2025-2.pdf"),
+            pdf("123", "2025-01-01 - 2025-01-31"),
+        )
+        .unwrap();
+        assert!(ok(invoke("2025-02-04", &[])).contains("2025-01-01"));
+        assert_eq!(count(dir, "statement_attempts"), 2);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+        assert_eq!(
+            fs::read(dir.join("123/2022-12-fio-7.pdf")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn older_year_requires_independent_matching_header() {
+        let h = home();
+        let dir = h.path();
+        metadata(dir, 8, "2022-11-01", "2022-11-30");
+        fs::write(dir.join("lastStatement"), "2022;008").unwrap();
+        let file = dir.join("2022-8.json");
+        let body: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        fs::remove_file(&file).unwrap();
+        let invoke = || replay(dir, "2025-02-03", "2022-11", &[]);
+        assert!(!invoke().status.success());
+        for (field, val) in [
+            ("accountId", "999"),
+            ("bankId", "1111"),
+            ("yearList", "2023"),
+            ("idList", "7"),
+            ("dateStart", "2022-11-02"),
+            ("dateEnd", "2022-12-31"),
+        ] {
+            let mut bad = body.clone();
+            bad["accountStatement"]["info"][field] = val.into();
+            fs::write(&file, bad.to_string()).unwrap();
+            assert!(!invoke().status.success());
+        }
+        // A bare ID cannot use the older year's file as a fallback.
+        fs::write(file, body.to_string()).unwrap();
+        fs::write(dir.join("lastStatement"), "8").unwrap();
+        assert!(!invoke().status.success());
+        for table in [
+            "statement_metadata",
+            "statement_latest",
+            "statement_unavailable",
+            "statement_attempts",
+        ] {
+            assert_eq!(count(dir, table), 0);
+        }
+    }
+
+    #[test]
+    fn archived_older_latest_allows_only_verified_same_year_predecessor() {
+        let h = home();
+        let dir = h.path();
+        let files = account_dir(dir);
+        let original = pdf("123", "2022-12-01 - 2022-12-31");
+        fs::write(files.join("2022-12-existing.pdf"), &original).unwrap();
+        metadata(dir, 6, "2022-11-01", "2022-11-30");
+        metadata(dir, 7, "2022-12-01", "2022-12-31");
+        fs::write(
+            dir.join("2022-6.pdf"),
+            pdf("123", "2022-11-01 - 2022-11-30"),
+        )
+        .unwrap();
+        let invoke = |day: &str| replay(dir, day, "2022-11", &[]);
+        assert!(ok(invoke("2025-03-03")).contains("2022-11-01"));
+        assert!(ok(invoke("2025-03-03")).contains("daily_limit"));
+        assert!(ok(invoke("2025-03-04")).contains("up_to_latest"));
+        assert_eq!(fs::read_dir(&files).unwrap().count(), 2);
+        assert_eq!(
+            fs::read(files.join("2022-12-existing.pdf")).unwrap(),
+            original
+        );
+        assert_eq!(count(dir, "statement_attempts"), 1);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+        assert_eq!(count(dir, "statement_latest"), 2);
+    }
+
+    #[test]
+    fn archived_january_bound_does_not_invent_previous_annual_series() {
+        let h = home();
+        let dir = h.path();
+        fs::write(
+            account_dir(dir).join("2022-01-local.pdf"),
+            pdf("123", "2022-01-01 - 2022-01-31"),
+        )
+        .unwrap();
+        metadata(dir, 12, "2021-12-01", "2021-12-31");
+        metadata(dir, 1, "2022-01-01", "2022-01-31");
+        fs::write(dir.join("lastStatement"), "2022/1").unwrap();
+        let result = ok(replay(dir, "2025-02-03", "2021-12", &[]));
+        assert!(result.contains("deferred") && result.contains("missing_annual_evidence"));
+        assert_eq!(count(dir, "statement_metadata"), 1);
+        assert_eq!(count(dir, "statement_attempts"), 0);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+    }
+
+    #[test]
+    fn older_bound_cannot_override_newer_local_evidence_or_range() {
+        let h = home();
+        let dir = h.path();
+        let files = account_dir(dir);
+        metadata(dir, 1, "2022-01-01", "2022-01-31");
+        fs::write(
+            files.join("2023-02-issued.pdf"),
+            pdf("123", "2023-02-01 - 2023-02-28"),
+        )
+        .unwrap();
+        assert!(!replay(dir, "2025-03-03", "2022-01", &[]).status.success());
+        assert_eq!(count(dir, "statement_latest"), 0);
+        fs::remove_file(files.join("2023-02-issued.pdf")).unwrap();
+        let db = Connection::open(dir.join("123.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO statements VALUES('2022-01-01',2,?,'2022-02-04')",
+            [pdf("123", "2022-01-01 - 2022-01-31")],
+        )
+        .unwrap();
+        assert!(!replay(dir, "2025-03-03", "2022-01", &[]).status.success());
+        assert_eq!(count(dir, "statement_latest"), 0);
+        assert_eq!(count(dir, "statement_metadata"), 0);
+        metadata(dir, 2, "2022-01-01", "2022-01-31");
+        assert!(ok(replay(dir, "2025-03-03", "2024-01", &[])).contains("up_to_latest"));
+        assert_eq!(count(dir, "statement_attempts"), 0);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+    }
+
+    #[test]
+    fn later_explicit_year_cannot_bypass_prague_cutoff() {
+        let h = home();
+        let dir = h.path();
+        metadata(dir, 3, "2025-01-01", "2025-01-31");
+        fs::write(dir.join("lastStatement"), "2025/3").unwrap();
+        fs::write(
+            dir.join("2025-3.pdf"),
+            pdf("123", "2025-01-01 - 2025-01-31"),
+        )
+        .unwrap();
+        let invoke = |day: &str| replay(dir, day, "2024-12", &[]);
+        assert!(ok(invoke("2025-02-02")).contains("prague_cutoff"));
+        for table in [
+            "statement_metadata",
+            "statement_latest",
+            "statement_unavailable",
+            "statement_attempts",
+        ] {
+            assert_eq!(count(dir, table), 0);
+        }
+        assert!(ok(invoke("2025-02-03")).contains("2025-01-01"));
+        assert_eq!(count(dir, "statement_attempts"), 1);
+    }
+
+    #[test]
     fn no_cross_year_guess_or_automatic_absence() {
         let h = home();
         let dir = h.path();
@@ -659,7 +842,7 @@ mod statements {
         .unwrap();
         metadata(dir, 1, "2024-01-01", "2024-01-31");
         let invoke = || replay(dir, "2024-02-03", "2023-12", &[]);
-        assert!(!invoke().status.success());
+        assert!(ok(invoke()).contains("missing_annual_evidence"));
         fs::remove_file(dir.join("lastStatement")).unwrap();
         assert!(!invoke().status.success());
         assert_eq!(count(dir, "statement_attempts"), 0);

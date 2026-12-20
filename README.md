@@ -162,25 +162,41 @@ about the bank's wire format.
 - JSON with explicit `yearList` and `idList` at the top level or inside
   `accountStatement.info`.
 
-Any supplied year must equal the gap's calendar year. Ambiguous layouts,
-zero and extra components are rejected. There is no fallback sweep across
-numbers or years. Diagnostics omit the response contents. There is no
-transaction cursor access.
+Ambiguous layouts, zero and extra components are rejected. Diagnostics omit
+response contents. Discovery never reads or changes a transaction cursor.
 
 The [official by-id JSON header](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=25)
-must confirm account, bank, year, official number and a full calendar month.
-A matching number with a different period cannot authorize the target PDF.
-A verified later eligible month may be retained under its own dates as an
-anchor for a future run. No hint or lookup failure establishes absence.
-A run makes at most one
-latest lookup and one by-id JSON lookup before a possible PDF GET. For an
-older gap in a verified annual series, it can probe the preceding official
-number once per run using JSON. The resulting dates must match the gap
-before any PDF GET. Discovery never decrements across years or equates
-numbers with months. If the year or number remains unresolved, an optional
-`--statement-info PATH` can supply a private official by-id JSON response
-for that exact month. The client independently rechecks it with the bank.
-An unresolved newest gap blocks older PDF downloads.
+must independently confirm the account, bank, official year and number,
+and the exact first and last dates of one calendar month in that year.
+A bare number or a local hint can only authorize the exact requested gap.
+
+When `lastStatement` explicitly names an earlier year than the newest gap,
+the CLI verifies that pair by ID before limiting the scan to the confirmed
+latest month. Newer verified files or database history block a conflicting
+bound. SQLite records the month, year, number, Prague observation day and
+source in `statement_latest`. Live and fixture observations are separate.
+Only the same day's observation can narrow the scan. On the next Prague
+day a newer gap requires fresh evidence. Historical mappings remain useful
+for their exact months. No intervening year is presumed to have statements,
+and the bound never creates absence records.
+
+The CLI rescans from the bound down to `--from-month`, skipping verified
+originals. `up_to_latest` means this range is covered through the observed
+latest month. If the latest year is later than the gap's year, a verified
+closed month yields `deferred` with `prague_cutoff` when too new or
+`missing_annual_evidence` when the older series is unresolved. Neither
+status spends a PDF attempt. Incomplete months and failed bindings stop
+discovery. No ineligible PDF is requested.
+
+A run makes at most one latest lookup, two by-id JSON lookups and one
+PDF request. The second JSON lookup can check the preceding number in a
+verified annual series when the latest is already archived. The dates must
+match the newest remaining gap. Discovery never decrements across years
+or equates numbers with months. If an older series is unresolved, supply
+one private official by-id JSON response for the exact gap using
+`--statement-info PATH`. For a gap below an earlier-year bound, first
+establish the bound without that option on the same Prague day. The CLI
+independently rechecks the supplied identity. No catalog is required.
 
 For two authorized isolated checks, use one disposable private archive and
 the same account, paths and month range on both runs.

@@ -49,7 +49,11 @@ fn schema(db: &Connection) -> Result<()> {
     CREATE UNIQUE INDEX IF NOT EXISTS statement_number ON statements(substr(month,1,4),number);
     CREATE TABLE IF NOT EXISTS statement_unavailable(month TEXT PRIMARY KEY,evidence TEXT NOT NULL,recorded_day TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS statement_attempts(day TEXT PRIMARY KEY,month TEXT NOT NULL,number INTEGER NOT NULL,outcome TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS statement_metadata(month TEXT PRIMARY KEY,year INTEGER NOT NULL, number INTEGER NOT NULL, UNIQUE(year,number));")?;
+    CREATE TABLE IF NOT EXISTS statement_metadata(month TEXT PRIMARY KEY,year INTEGER NOT NULL, number INTEGER NOT NULL, UNIQUE(year,number));
+    CREATE TABLE IF NOT EXISTS statement_latest(
+        observed_day TEXT NOT NULL, month TEXT NOT NULL, year INTEGER NOT NULL,
+        number INTEGER NOT NULL, source TEXT NOT NULL, PRIMARY KEY(observed_day,source)
+    );")?;
     Ok(())
 }
 
@@ -96,9 +100,9 @@ fn missing(
     account: &str,
     day: Date,
     first: Date,
+    mut month: Date,
 ) -> Result<Option<Date>> {
     let files = pdf::inventory(dir)?;
-    let mut month = eligible(day);
     while month >= first {
         if pdf::present(
             files.get(&month).map_or(&[], Vec::as_slice),
@@ -152,9 +156,21 @@ fn key(info: &Value) -> Result<Key> {
     })
 }
 
-// Section 5.2.6 gives no wire format. The requested month supplies the
-// only year we may probe. A numeric hint never establishes a binding.
-fn numeric_hint(body: &[u8], requested_year: i32) -> Result<Key> {
+// Only an explicit year AND number from lastStatement can bound the
+// search. A bare ID, local hint or predecessor can only match an exact gap.
+#[derive(Clone, Copy)]
+enum Hint {
+    Latest(Key),
+    Exact(Key),
+}
+
+enum Discovery {
+    Ready(Date, Key),
+    UpToLatest,
+    Deferred(&'static str),
+}
+
+fn numeric_hint(body: &[u8], requested_year: i32) -> Result<Hint> {
     ensure!(body.len() <= 32, "Oversized numeric lastStatement hint");
     let text = std::str::from_utf8(body)?;
     let fields =
@@ -163,31 +179,32 @@ fn numeric_hint(body: &[u8], requested_year: i32) -> Result<Key> {
         .captures(text)
         .context("Unsupported numeric lastStatement layout")?;
     let first = &parts[1];
-    let id = match parts.get(2).map(|m| m.as_str()) {
-        None => first,
+    let (year, id) = match parts.get(2).map(|m| m.as_str()) {
+        None => (None, first),
         Some(second) => {
             let (year, number) = match (first.len(), second.len()) {
                 (4, 1..=3) => (first, second),
                 (1..=3, 4) => (second, first),
                 _ => anyhow::bail!("Ambiguous numeric lastStatement pair"),
             };
-            ensure!(
-                year.parse::<i32>()? == requested_year,
-                "Statement hint outside requested year"
-            );
-            number
+            let year = year.parse::<i32>()?;
+            ensure!((1990..=9999).contains(&year), "Invalid statement year");
+            (Some(year), number)
         }
     };
     ensure!(id.len() <= 3, "Missing bounded statement number");
     let id = id.parse::<u32>()?;
     ensure!(id > 0, "Invalid statement number");
-    Ok(Key {
-        year: requested_year,
-        id,
+    Ok(match year {
+        Some(year) => Hint::Latest(Key { year, id }),
+        None => Hint::Exact(Key {
+            year: requested_year,
+            id,
+        }),
     })
 }
 
-fn latest(raw: &[u8], account: &str, requested_year: i32) -> Result<Key> {
+fn latest(raw: &[u8], account: &str, requested_year: i32) -> Result<Hint> {
     let body = raw.trim_ascii();
     if body.first().is_some_and(u8::is_ascii_digit) {
         return numeric_hint(body, requested_year);
@@ -203,11 +220,7 @@ fn latest(raw: &[u8], account: &str, requested_year: i32) -> Result<Key> {
         verify_account(info, account)?
     }
     let hint = key(info).context("Missing lastStatement identity")?;
-    ensure!(
-        hint.year == requested_year,
-        "Statement hint outside requested year"
-    );
-    Ok(hint)
+    Ok(Hint::Latest(hint))
 }
 
 fn binding(raw: &[u8], account: &str) -> Result<(Date, Key)> {
@@ -236,6 +249,18 @@ fn binding(raw: &[u8], account: &str) -> Result<(Date, Key)> {
 }
 
 fn remember(db: &Connection, month: Date, k: Key) -> Result<()> {
+    // Pre-migration originals may have no corresponding metadata row.
+    let conflict: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM statements
+         WHERE (month=?1 AND number<>?2)
+            OR (substr(month,1,4)=?3 AND number=?2 AND month<>?1))",
+        params![month, k.id, k.year.to_string()],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        !conflict,
+        "Statement identity conflicts with saved original"
+    );
     db.execute(
         "INSERT OR IGNORE INTO statement_metadata VALUES(?,?,?)",
         params![month, k.year, k.id],
@@ -277,7 +302,7 @@ impl Statements {
         Ok(())
     }
 
-    fn lookup_key(&self, db: &Connection, month: Date, day: Date) -> Result<Key> {
+    fn local_hint(&self, db: &Connection, month: Date) -> Result<Option<Key>> {
         let account = &self.local.account;
         if let Some(path) = &self.statement_info {
             let f = OpenOptions::new()
@@ -294,7 +319,7 @@ impl Statements {
                 date == month,
                 "Supplied statement does not cover newest missing month"
             );
-            return Ok(k);
+            return Ok(Some(k));
         }
         // A verified later statement permits one bounded metadata probe
         // inside its own annual series. Its predecessor need not be monthly.
@@ -307,23 +332,16 @@ impl Statements {
                 (2..=999).contains(&id),
                 "No earlier verified annual series; need official by-id JSON"
             );
-            Ok(Key {
+            Ok(Some(Key {
                 year: month.year(),
                 id: id - 1,
-            })
+            }))
         } else {
-            let raw = self
-                .source
-                .fetch(db, Request::LastStatement, || self.verify_day(day))?;
-            latest(&raw, account, month.year())
+            Ok(None)
         }
     }
 
-    fn discover(&self, db: &Connection, month: Date, day: Date) -> Result<Key> {
-        if let Some(k) = known(db, month)? {
-            return Ok(k);
-        }
-        let k = self.lookup_key(db, month, day)?;
+    fn verify_key(&self, db: &Connection, k: Key, day: Date) -> Result<Date> {
         let raw = self
             .source
             .fetch(db, Request::StatementInfo(k.year, k.id), || {
@@ -331,17 +349,130 @@ impl Statements {
             })?;
         let (actual, verified) = binding(&raw, &self.local.account)?;
         ensure!(k == verified, "By-id identity mismatch");
-        // A confirmed later month is useful as an anchor for a subsequent
-        // run. Never bind it to the gap, or cache a stale earlier result.
+        self.verify_day(day)?;
+        Ok(actual)
+    }
+
+    fn exact(&self, db: &Connection, month: Date, day: Date, k: Key) -> Result<Key> {
+        let actual = self.verify_key(db, k, day)?;
+        // A later eligible binding can anchor a subsequent same-year probe.
         if actual > month && actual <= eligible(day) {
-            remember(db, actual, verified)?;
+            remember(db, actual, k)?;
         }
         ensure!(
             actual == month,
-            "Official statement covers a different month; newest gap unresolved, no PDF requested"
+            "Official statement covers a different month; no PDF requested"
         );
-        remember(db, month, verified)?;
-        Ok(verified)
+        remember(db, month, k)?;
+        Ok(k)
+    }
+
+    fn provenance(&self) -> &'static str {
+        if self.source.offline() {
+            "fixture:lastStatement+by-id"
+        } else {
+            "lastStatement+by-id"
+        }
+    }
+
+    fn check_bound(&self, db: &Connection, dir: &Path, day: Date, month: Date) -> Result<()> {
+        ensure!(
+            month <= eligible(day),
+            "Latest statement is not eligible yet"
+        );
+        let newer: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM statement_metadata WHERE month>?
+                UNION ALL SELECT 1 FROM statements WHERE month>?)",
+            params![month, month],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            !newer,
+            "Latest statement conflicts with newer verified history"
+        );
+        for (date, paths) in pdf::inventory(dir)?.range((month + Months::new(1))..) {
+            ensure!(
+                !pdf::present(paths, &self.local.account, *date, dir)?,
+                "Latest statement conflicts with a newer archived file"
+            );
+        }
+        self.verify_day(day)
+    }
+
+    // Only today's explicit lastStatement identity plus an independently
+    // matched by-id response can narrow the inventory scan.
+    fn older_latest(&self, db: &mut Connection, dir: &Path, day: Date, k: Key) -> Result<Date> {
+        let month = self.verify_key(db, k, day)?;
+        self.check_bound(db, dir, day, month)?;
+        let tx = db.transaction()?;
+        remember(&tx, month, k)?;
+        tx.execute("DELETE FROM statement_unavailable WHERE month=?", [month])?;
+        tx.execute(
+            "INSERT INTO statement_latest(observed_day,month,year,number,source)
+            VALUES(?,?,?,?,?)",
+            params![day, month, k.year, k.id, self.provenance()],
+        )?;
+        tx.commit()?;
+        Ok(month)
+    }
+
+    fn discover(&self, db: &mut Connection, dir: &Path, gap: Date, day: Date) -> Result<Discovery> {
+        if let Some(k) = known(db, gap)? {
+            return Ok(Discovery::Ready(gap, k));
+        }
+        let cached: Option<Date> = db
+            .query_row(
+                "SELECT l.month FROM statement_latest l JOIN statement_metadata m
+                ON (l.month,l.year,l.number)=(m.month,m.year,m.number)
+             WHERE l.observed_day=? AND l.source=? AND l.month<?",
+                params![day, self.provenance(), gap],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let bound = if let Some(date) = cached {
+            self.check_bound(db, dir, day, date)?;
+            date
+        } else {
+            let hint = if let Some(k) = self.local_hint(db, gap)? {
+                Hint::Exact(k)
+            } else {
+                let raw = self
+                    .source
+                    .fetch(db, Request::LastStatement, || self.verify_day(day))?;
+                latest(&raw, &self.local.account, gap.year())?
+            };
+            match hint {
+                Hint::Latest(k) if k.year < gap.year() => self.older_latest(db, dir, day, k)?,
+                Hint::Latest(k) if k.year > gap.year() => {
+                    let actual = self.verify_key(db, k, day)?;
+                    ensure!(
+                        actual < day.with_day(1).unwrap(),
+                        "Latest month has not closed"
+                    );
+                    return Ok(Discovery::Deferred(if actual > eligible(day) {
+                        "prague_cutoff"
+                    } else {
+                        "missing_annual_evidence"
+                    }));
+                }
+                Hint::Latest(k) | Hint::Exact(k) => {
+                    return Ok(Discovery::Ready(gap, self.exact(db, gap, day, k)?));
+                }
+            }
+        };
+        // Re-run the actual directory/backup scan. The latest issued PDF
+        // may already be present, or may predate the requested range.
+        let Some(month) = missing(db, dir, &self.local.account, day, self.from_month, bound)?
+        else {
+            return Ok(Discovery::UpToLatest);
+        };
+        if let Some(k) = known(db, month)? {
+            return Ok(Discovery::Ready(month, k));
+        }
+        let Some(k) = self.local_hint(db, month)? else {
+            return Ok(Discovery::Deferred("missing_annual_evidence"));
+        };
+        Ok(Discovery::Ready(month, self.exact(db, month, day, k)?))
     }
 
     pub fn run(self) -> Result<()> {
@@ -351,7 +482,15 @@ impl Statements {
         let db = &mut archive.db;
         let dir = pdf::directory(&self.local, self.pdf_dir.as_deref())?;
         schema(db)?;
-        let Some(month) = missing(db, &dir, &self.local.account, day, self.from_month)? else {
+        let Some(month) = missing(
+            db,
+            &dir,
+            &self.local.account,
+            day,
+            self.from_month,
+            eligible(day),
+        )?
+        else {
             println!("{}", json!({"attempted":false,"status":"covered"}));
             return Ok(());
         };
@@ -364,7 +503,20 @@ impl Statements {
             println!("{}", json!({"attempted":false,"status":"daily_limit"}));
             return Ok(());
         }
-        let k = self.discover(db, month, day)?;
+        let (month, k) = match self.discover(db, &dir, month, day)? {
+            Discovery::Ready(month, k) => (month, k),
+            Discovery::UpToLatest => {
+                println!("{}", json!({"attempted":false,"status":"up_to_latest"}));
+                return Ok(());
+            }
+            Discovery::Deferred(reason) => {
+                println!(
+                    "{}",
+                    json!({"attempted":false,"status":"deferred","reason":reason})
+                );
+                return Ok(());
+            }
+        };
         if self.metadata_only {
             println!(
                 "{}",
@@ -457,7 +609,9 @@ mod tests {
             "7.2024",
             "2024,007",
         ] {
-            let hint = latest(text.as_bytes(), "123", 2024).unwrap();
+            let hint = match latest(text.as_bytes(), "123", 2024).unwrap() {
+                Hint::Latest(k) | Hint::Exact(k) => k,
+            };
             assert_eq!((hint.year, hint.id), (2024, 7));
         }
         for text in [
@@ -468,8 +622,8 @@ mod tests {
             "7/8",
             "2024/2024",
             "2024/7/1",
-            "2023/7",
-            "7/2025",
+            "1989/7",
+            "7/0000",
             "7.0",
             "-7",
             "+7",

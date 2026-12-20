@@ -8,6 +8,7 @@
 //! - `fetcher` — Core fetch logic that orchestrates fetching and storage
 //! - `storage` — Transaction storage trait and implementations (filesystem, gdrive)
 
+pub mod archive;
 pub mod client;
 pub mod fetcher;
 pub mod storage;

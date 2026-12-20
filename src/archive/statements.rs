@@ -60,6 +60,11 @@ fn schema(db: &Connection) -> Result<()> {
         observed_day TEXT NOT NULL, source TEXT NOT NULL, original BLOB,
         PRIMARY KEY(year,number), UNIQUE(observed_day,source)
     );
+    CREATE TABLE IF NOT EXISTS statement_range_receipts(
+        year INTEGER NOT NULL, number INTEGER NOT NULL, source TEXT NOT NULL,
+        sha256 BLOB NOT NULL CHECK(length(sha256)=32), PRIMARY KEY(year,number),
+        FOREIGN KEY(year,number) REFERENCES statement_ranges(year,number)
+    );
     CREATE TABLE IF NOT EXISTS statement_latest(
         observed_day TEXT NOT NULL, month TEXT NOT NULL, year INTEGER NOT NULL,
         number INTEGER NOT NULL, source TEXT NOT NULL, PRIMARY KEY(observed_day,source)
@@ -691,7 +696,9 @@ impl Statements {
                 return Err(e);
             }
         };
-        if let Err(e) = pdf::validate(&raw, &self.local.account, doc, &dir) {
+        // This is the successful response from Request::Statement for the
+        // independently verified key above. Detached inventory never enters here.
+        if let Err(e) = pdf::validate_response(&raw, &self.local.account, doc, &dir) {
             outcome(if e.to_string() == "Malformed PDF" {
                 "malformed"
             } else {
@@ -707,13 +714,21 @@ impl Statements {
                     "INSERT INTO statements VALUES(?,?,?,?)",
                     params![month, k.id, raw, day],
                 )?;
+                pdf::publish(&dir, doc, k.id, &raw)?;
+                reconcile(db, month)?;
             }
-            Document::Multi(range) => ranges::save(db, range, &raw)?,
-        }
-        pdf::publish(&dir, doc, k.id, &raw)?;
-        match doc {
-            Document::Month(month) => reconcile(db, month)?,
-            Document::Multi(range) => ranges::reconcile(db, range)?,
+            Document::Multi(range) => {
+                ranges::save_response(
+                    db,
+                    &self.local.account,
+                    self.provenance(),
+                    day,
+                    range,
+                    &raw,
+                )?;
+                pdf::publish_range(&dir, &self.local.account, range, &raw)?;
+                ranges::reconcile(db, range)?;
+            }
         }
         println!("{}", json!({"attempted":true,"archived":label}));
         Ok(())

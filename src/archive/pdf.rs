@@ -106,6 +106,30 @@ pub(super) fn present(paths: &[PathBuf], account: &str, month: Date, dir: &Path)
 // Filesystem-only recovery also requires the printed official identity.
 // Ignore collision suffixes, never accept a monthly filename as a range.
 pub(super) fn range_file(dir: &Path, account: &str, range: Range) -> Result<Option<Vec<u8>>> {
+    find_range(dir, account, range, None)
+}
+
+// The caller has validated these exact bytes. A detached file with no
+// printed identity can suppress publication only by matching them verbatim.
+pub(super) fn publish_range(
+    dir: &Path,
+    account: &str,
+    range: Range,
+    verified: &[u8],
+) -> Result<()> {
+    if let Some(file) = find_range(dir, account, range, Some(verified))? {
+        ensure!(file == verified, "Saved range and archive file disagree");
+        return Ok(());
+    }
+    publish(dir, Document::Multi(range), range.number, verified)
+}
+
+fn find_range(
+    dir: &Path,
+    account: &str,
+    range: Range,
+    verified: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>> {
     let stem = range.stem();
     let mut found = None;
     for entry in fs::read_dir(dir)? {
@@ -131,7 +155,12 @@ pub(super) fn range_file(dir: &Path, account: &str, range: Range) -> Result<Opti
         let Some(raw) = read_original(&entry.path())? else {
             continue;
         };
-        match validate(&raw, account, Document::Multi(range), dir) {
+        let check = if verified == Some(raw.as_slice()) {
+            Ok(())
+        } else {
+            validate(&raw, account, Document::Multi(range), dir)
+        };
+        match check {
             Ok(()) => {
                 ensure!(
                     found.as_ref().is_none_or(|other| other == &raw),
@@ -175,7 +204,27 @@ pub(super) fn publish(dir: &Path, doc: Document, id: u32, raw: &[u8]) -> Result<
     anyhow::bail!("No safe PDF destination available")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Detached,
+    ByIdResponse,
+}
+
 pub(super) fn validate(raw: &[u8], account: &str, doc: Document, dir: &Path) -> Result<()> {
+    check_pdf(raw, account, doc, dir, Origin::Detached)
+}
+
+// Only the exact by-id response or its receipt-checked recovery copy.
+pub(super) fn validate_response(
+    raw: &[u8],
+    account: &str,
+    doc: Document,
+    dir: &Path,
+) -> Result<()> {
+    check_pdf(raw, account, doc, dir, Origin::ByIdResponse)
+}
+
+fn check_pdf(raw: &[u8], account: &str, doc: Document, dir: &Path, origin: Origin) -> Result<()> {
     ensure!(
         raw.starts_with(b"%PDF-") && raw.trim_ascii_end().ends_with(b"%%EOF"),
         "Malformed PDF"
@@ -216,30 +265,53 @@ pub(super) fn validate(raw: &[u8], account: &str, doc: Document, dir: &Path) -> 
     let (start, end) = match doc {
         Document::Month(month) => (month, (month + Months::new(1)).pred_opt().unwrap()),
         Document::Multi(range) => {
-            let identity = Regex::new(
-                r"(?im)^[ \t]*(?:číslo výpisu|výpis č\.?|statement (?:number|no\.?))[ \t]*:?[ \t]*([0-9]{1,4})[ \t]*/[ \t]*([0-9]{1,4})[ \t]*\r?$",
-            )?;
-            let mut ids = identity.captures_iter(header);
-            let id = ids.next().context("Missing PDF statement identity")?;
-            let (year, number) = if id[1].len() == 4 {
-                (&id[1], &id[2])
-            } else {
-                (&id[2], &id[1])
-            };
-            ensure!(
-                ids.next().is_none()
-                    && year.len() == 4
-                    && number.len() <= 3
-                    && year.parse::<i32>()? == range.year
-                    && number.parse::<u32>()? == range.number,
-                "Unverified PDF statement identity"
-            );
+            check_identity(text, header, range, origin)?;
             (range.start, range.end)
         }
     };
     ensure!(
         dates.len() == 1 && parse(&dates[0][1])? == start && parse(&dates[0][2])? == end,
         "Unverified PDF period"
+    );
+    Ok(())
+}
+
+// Detect labels independently of parsing their values. A broken or repeated
+// label anywhere in the document must never become "identity not printed".
+fn check_identity(text: &str, header: &str, range: Range, origin: Origin) -> Result<()> {
+    let label = r"(?:číslo[ \t]+výpisu|č\.?[ \t]+výpisu|výpis[ \t]+(?:číslo|č\.?|id)|statement[ \t]*(?:number|no\.?|id|#))";
+    // Deliberately recognize more than the isolated formats we accept.
+    let markers = Regex::new(
+        r"(?i)\b(?:číslo\s+výpisu|č\.?\s*výpisu|výpis\s+(?:číslo|č\.?|id)|statement\s*(?:number|no\.?|id|#)|(?:výpis|statement)[ \t]*:?[ \t]*[0-9])",
+    )?;
+    let mut hits = markers.find_iter(text);
+    let bare = Regex::new(r"(?m)^[\x0c \t]*[0-9]{1,4}[ \t]*/[ \t]*[0-9]{1,4}[ \t]*\r?$")?;
+    ensure!(!bare.is_match(text), "Ambiguous PDF statement identity");
+    if hits.next().is_none() {
+        ensure!(
+            origin == Origin::ByIdResponse,
+            "Missing PDF statement identity"
+        );
+        return Ok(());
+    }
+    ensure!(hits.next().is_none(), "Repeated PDF statement identity");
+    let identity = Regex::new(&format!(
+        r"(?im)^[ \t]*{label}[ \t]*:?[ \t]*([0-9]{{1,4}})[ \t]*/[ \t]*([0-9]{{1,4}})[ \t]*\r?$"
+    ))?;
+    let id = identity
+        .captures(header)
+        .context("Malformed PDF statement identity")?;
+    let (year, number) = if id[1].len() == 4 {
+        (&id[1], &id[2])
+    } else {
+        (&id[2], &id[1])
+    };
+    ensure!(
+        year.len() == 4
+            && number.len() <= 3
+            && year.parse::<i32>()? == range.year
+            && number.parse::<u32>()? == range.number,
+        "Unverified PDF statement identity"
     );
     Ok(())
 }

@@ -154,9 +154,26 @@ to inspect the verified start and end dates without requesting a PDF.
 For an explicit latest year and number the opt-in accepts 2–12 complete
 consecutive calendar months. The official year must occur in the range.
 By-id metadata must confirm the same year, number, account and bank. The
-first page must also show the exact account, bank and period and a unique
-labeled statement number/year pair (for example `Statement number: 17/2024`
-or `Výpis č. 17/2024`). Unsupported layouts stop without publication.
+first page must also show the exact account, bank and period. A printed
+statement identity must be a single matching labeled number/year pair
+on the first page (for example `Výpis č. 17/2024`). Repeated, conflicting,
+malformed or ambiguous recognized markers anywhere in the PDF stop publication.
+
+When no identity is printed, the CLI accepts the original only from the
+exact verified by-id PDF request. The live client requires HTTPS and HTTP
+200 from the fixed Fio host and follows no redirects. A detached file
+requires a matching printed identity even after metadata verification.
+Once the response is verified, an existing byte-for-byte match avoids
+duplicate publication. Offline responses carry separate fixture provenance.
+
+The original and a `statement_range_receipts` row are saved atomically for
+by-id responses. The SHA-256 digest binds the bytes to the account, bank,
+dates, official year and number, and source. Recovery checks the receipt
+and parses the saved PDF again. Locally adopted and legacy originals have
+no receipt and must pass the printed identity check. The private SQLite
+database is trusted. The digest detects corruption and does not protect
+against someone rewriting both the original and its receipt.
+
 The final month must meet the same Prague day-3 cutoff. A range ending
 before `--from-month` is skipped. An overlapping range is kept intact.
 
@@ -179,9 +196,9 @@ and `outside_range` spend no PDF attempt.
 Both modes use the same lock, rate limiter and daily attempt row. The
 range filename stem identifies a range attempt in the existing text
 column. The previous monthly writer ignores range filenames and the extra
-table. The new writer rejects reuse of a range ID for a monthly original.
+tables. The new writer rejects reuse of a range ID for a monthly original.
 Opt-in runs recover missing files from verified bytes before discovery
-and can adopt a matching file after independent by-id confirmation.
+and can adopt a file with matching printed identity after by-id confirmation.
 Conflicting valid bytes require review. Keep the database and directory
 together when backing up or rolling back.
 

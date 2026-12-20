@@ -251,17 +251,33 @@ mod statements {
         statement_pdf(account, period, "")
     }
     fn statement_pdf(account: &str, period: &str, identity: &str) -> Vec<u8> {
+        page(&format!(
+            "Account: {account}/2010\nPeriod: {period}\n{identity}"
+        ))
+    }
+    fn fio_page(account: &str, period: &str, identity: &str) -> Vec<u8> {
+        page(&format!(
+            "Výpis z účtu\nÚčet: {account}\nVýpis za období: {period}\n{identity}"
+        ))
+    }
+    fn page(lines: &str) -> Vec<u8> {
         use std::fmt::Write;
-        let stream = format!(
-            "BT /F1 12 Tf 50 750 Td (Account: {account}/2010) Tj 0 -18 Td (Period: {period}) Tj 0 -18 Td ({identity}) Tj ET\n"
-        );
+        // WinAnsi with an extra ccaron for synthetic Czech headers.
+        let text = lines
+            .replace('ý', r"\375")
+            .replace('ú', r"\372")
+            .replace('Ú', r"\332")
+            .replace('č', r"\200")
+            .replace('í', r"\355")
+            .replace('\n', ") Tj 0 -18 Td (");
+        let stream = format!("BT /F1 12 Tf 50 750 Td ({text}) Tj ET\n");
         let mut document = String::from("%PDF-1.4\n");
         let mut xref = String::from("xref\n0 6\n0000000000 65535 f \n");
         for (n,obj) in [
  "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
  "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
  "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".into(),
- "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+ "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [128 /ccaron] >> >>".into(),
  format!("<< /Length {} >>\nstream\n{stream}endstream",stream.len())
  ].iter().enumerate(){
  writeln!(xref,"{:010} 00000 n ",document.len()).unwrap();
@@ -384,6 +400,10 @@ mod statements {
         fs::write(account_dir(dir).join(name), &raw).unwrap();
         metadata(dir, 4, "2022-01-01", "2022-12-31");
         assert!(ok(invoke(dir, "2025-03-03")).contains("range_present"));
+        assert_eq!(count(dir, "statement_range_receipts"), 0);
+        fs::remove_file(dir.join("123").join(name)).unwrap();
+        assert!(ok(invoke(dir, "2025-03-03")).contains("range_present"));
+        assert_eq!(fs::read(dir.join("123").join(name)).unwrap(), raw);
         assert_eq!(count(dir, "statement_attempts"), 0);
         assert_eq!(fs::read_dir(dir.join("123")).unwrap().count(), 1);
     }
@@ -517,6 +537,169 @@ mod statements {
     }
 
     #[test]
+    fn response_receipt_failure_rolls_back_original_and_keeps_attempt() {
+        let h = home();
+        let dir = h.path();
+        five(dir);
+        fs::write(dir.join("2024-17.pdf"), fio_page("123/2010", FIVE, "")).unwrap();
+        let invoke = |flags: &[&str]| replay(dir, "2024-06-03", "2024-01", flags);
+        ok(invoke(&["--multi-month", "--metadata-only"]));
+        let db = Connection::open(dir.join("123.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_receipt BEFORE INSERT ON statement_range_receipts
+            BEGIN SELECT RAISE(ABORT,'synthetic receipt error'); END;",
+        )
+        .unwrap();
+        assert!(!invoke(MULTI).status.success());
+        assert_eq!(count(dir, "statement_range_receipts"), 0);
+        db.query_row(
+            "SELECT 1 FROM statement_ranges WHERE original IS NULL",
+            [],
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fs::read_dir(dir.join("123")).unwrap().count(), 0);
+        assert!(ok(invoke(MULTI)).contains("daily_limit"));
+    }
+
+    #[test]
+    fn numberless_by_id_response_recovers_only_exact_receipted_bytes() {
+        let h = home();
+        let dir = h.path();
+        five(dir);
+        let raw = fio_page("123/2010", FIVE, "");
+        fs::write(dir.join("2024-17.pdf"), &raw).unwrap();
+        let invoke = || replay(dir, "2024-06-03", "2024-01", MULTI);
+        assert!(ok(invoke()).contains("archived"));
+        let target = dir.join("123").join(NAME);
+        assert_eq!(fs::read(&target).unwrap(), raw);
+        let db = Connection::open(dir.join("123.sqlite")).unwrap();
+        db.query_row(
+            "SELECT 1 FROM statement_range_receipts WHERE source='fixture:lastStatement+by-id'
+            AND year=2024 AND number=17 AND length(sha256)=32",
+            [],
+            |_| Ok(()),
+        )
+        .unwrap();
+        for f in ["lastStatement", "2024-17.json", "2024-17.pdf"] {
+            fs::remove_file(dir.join(f)).unwrap();
+        }
+        fs::remove_file(&target).unwrap();
+        assert!(ok(invoke()).contains("daily_limit"));
+        assert!(ok(invoke()).contains("daily_limit"));
+        assert_eq!(fs::read(&target).unwrap(), raw);
+        assert_eq!(fs::read_dir(dir.join("123")).unwrap().count(), 1);
+        assert_eq!(count(dir, "statement_attempts"), 1);
+        // A re-rendered PDF with identical header fields is not the response.
+        let modified = fio_page("123/2010", FIVE, "Different content");
+        fs::write(&target, &modified).unwrap();
+        ok(invoke());
+        assert_eq!(fs::read(&target).unwrap(), modified);
+        let restored = target.with_file_name(NAME.replace(".pdf", "-1.pdf"));
+        assert_eq!(fs::read(&restored).unwrap(), raw);
+        fs::remove_file(&restored).unwrap();
+        db.execute("UPDATE statement_ranges SET original=?", [&modified])
+            .unwrap();
+        assert!(!invoke().status.success());
+        assert!(!restored.exists());
+        db.execute("UPDATE statement_ranges SET original=?", [&raw])
+            .unwrap();
+        db.execute(
+            "UPDATE statement_range_receipts SET source='lastStatement+by-id'",
+            [],
+        )
+        .unwrap();
+        assert!(!invoke().status.success());
+        db.execute("DELETE FROM statement_range_receipts", [])
+            .unwrap();
+        assert!(!invoke().status.success());
+        assert!(!restored.exists());
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+    }
+
+    #[test]
+    fn numberless_detached_file_needs_independent_response_before_deduplication() {
+        let h = home();
+        let dir = h.path();
+        five(dir);
+        let files = account_dir(dir);
+        let raw = fio_page("123/2010", FIVE, "");
+        fs::write(files.join(NAME), &raw).unwrap();
+        fs::remove_file(dir.join("2024-17.pdf")).unwrap();
+        let invoke = |day: &str| replay(dir, day, "2024-01", MULTI);
+        assert!(!invoke("2024-06-03").status.success());
+        let db = Connection::open(dir.join("123.sqlite")).unwrap();
+        db.query_row(
+            "SELECT 1 FROM statement_ranges WHERE original IS NULL",
+            [],
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(count(dir, "statement_range_receipts"), 0);
+        fs::write(dir.join("2024-17.pdf"), &raw).unwrap();
+        assert!(ok(invoke("2024-06-04")).contains("archived"));
+        fs::remove_file(dir.join("2024-17.pdf")).unwrap();
+        assert!(ok(invoke("2024-06-05")).contains("range_present"));
+        assert_eq!(count(dir, "statement_attempts"), 2);
+        assert_eq!(count(dir, "statement_range_receipts"), 1);
+        assert_eq!(fs::read_dir(&files).unwrap().count(), 1);
+        assert_eq!(fs::read(files.join(NAME)).unwrap(), raw);
+    }
+
+    #[test]
+    fn by_id_does_not_override_invalid_headers_or_ambiguous_identity() {
+        let h = home();
+        let dir = h.path();
+        five(dir);
+        for (i, (account, period, identity)) in [
+            ("999/2010", FIVE, ""),
+            ("123/0100", FIVE, ""),
+            ("123/2010", "2024-02-01 - 2024-05-31", ""),
+            ("123/2010", "2024-01-01 - 2024-05-30", ""),
+            ("123/2010", FIVE, "Výpis č. 18/2024"),
+            ("123/2010", FIVE, "Výpis č. 17/"),
+            ("123/2010", FIVE, "Statement number: 17/2024 extra"),
+            (
+                "123/2010",
+                FIVE,
+                "Statement number: 17/2024\nStatement no. 17/2024",
+            ),
+            (
+                "123/2010",
+                FIVE,
+                "Statement number: 17/2024\nVýpis č. 17/2023",
+            ),
+            (
+                "123/2010",
+                FIVE,
+                "Statement number: 17/2024\nStatement ID: missing",
+            ),
+            ("123/2010", FIVE, "17/2024"),
+            ("123/2010", FIVE, "Statement number: 2024/2024"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fs::write(dir.join("2024-17.pdf"), fio_page(account, period, identity)).unwrap();
+            let day = format!("2024-06-{:02}", i + 3);
+            assert!(
+                !replay(dir, &day, "2024-01", MULTI).status.success(),
+                "case {i}"
+            );
+            assert_eq!(count(dir, "statement_attempts"), i + 1);
+        }
+        assert_eq!(count(dir, "statement_range_receipts"), 0);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+        assert_eq!(fs::read_dir(dir.join("123")).unwrap().count(), 0);
+        fs::write(
+            dir.join("2024-17.pdf"),
+            fio_page("123/2010", FIVE, "Výpis č. 17/2024"),
+        )
+        .unwrap();
+        assert!(ok(replay(dir, "2024-06-18", "2024-01", MULTI)).contains("archived"));
+    }
+
+    #[test]
     fn range_pdf_requires_exact_identity_account_and_dates() {
         let h = home();
         let dir = h.path();
@@ -530,7 +713,7 @@ mod statements {
             ),
             ("123", FIVE, "Statement number: 18/2024"),
             ("123", FIVE, "Statement number: 17/2023"),
-            ("123", FIVE, ""),
+            ("123", FIVE, "Statement number:"),
         ]
         .into_iter()
         .enumerate()

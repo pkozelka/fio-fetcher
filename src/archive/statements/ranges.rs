@@ -93,13 +93,50 @@ pub(super) fn present(db: &Connection, dir: &Path, account: &str, range: Range) 
     Ok(true)
 }
 
-pub(super) fn save(db: &Connection, range: Range, bytes: &[u8]) -> Result<()> {
+fn save(db: &Connection, range: Range, bytes: &[u8]) -> Result<()> {
     let n = db.execute(
         "UPDATE statement_ranges SET original=? WHERE start=? AND end=?
         AND year=? AND number=? AND original IS NULL",
         params![bytes, range.start, range.end, range.year, range.number],
     )?;
     ensure!(n == 1, "Cannot replace saved original");
+    Ok(())
+}
+
+// A metadata observation alone says nothing about the origin of a file.
+// Bind the exact response to this account, environment and official range.
+// The private database is the trust boundary, the digest detects corruption.
+fn receipt(account: &str, source: &str, range: Range, raw: &[u8]) -> ring::digest::Digest {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    hash.update(format!("fio:by-id:pdf:v1/{source}/{account}/2010/{}/", range.stem()).as_bytes());
+    hash.update(raw);
+    hash.finish()
+}
+
+pub(super) fn save_response(
+    db: &mut Connection,
+    account: &str,
+    source: &str,
+    day: Date,
+    range: Range,
+    raw: &[u8],
+) -> Result<()> {
+    let tx = db.transaction()?;
+    ensure!(
+        observed(&tx, day, source)? == Some(range),
+        "Missing matching by-id observation"
+    );
+    save(&tx, range, raw)?;
+    tx.execute(
+        "INSERT INTO statement_range_receipts(year,number,source,sha256) VALUES(?,?,?,?)",
+        params![
+            range.year,
+            range.number,
+            source,
+            receipt(account, source, range, raw).as_ref()
+        ],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -115,21 +152,28 @@ pub(super) fn reconcile(db: &Connection, range: Range) -> Result<()> {
 // Validate one original at a time and never overwrite an occupied path.
 pub(super) fn recover(db: &Connection, dir: &Path, account: &str, source: &str) -> Result<()> {
     let mut stmt = db.prepare(
-        "SELECT start,end,year,number,original FROM statement_ranges
-        WHERE source=? AND original IS NOT NULL",
+        "SELECT r.start,r.end,r.year,r.number,r.original,p.source,p.sha256
+         FROM statement_ranges r LEFT JOIN statement_range_receipts p USING(year,number)
+         WHERE r.source=? AND (r.original IS NOT NULL OR p.sha256 IS NOT NULL)",
     )?;
     let mut rows = stmt.query([source])?;
     while let Some(r) = rows.next()? {
         let (start, end, k) = row(r)?;
         let range = checked(start, end, k)?;
         let raw = r.get_ref(4)?.as_blob()?;
-        if let Some(file) = pdf::range_file(dir, account, range)? {
-            ensure!(file == raw, "Saved range and archive file disagree");
+        let doc = Document::Multi(range);
+        if let Some(saved_source) = r.get::<_, Option<String>>(5)? {
+            ensure!(
+                saved_source == source
+                    && r.get_ref(6)?.as_blob()? == receipt(account, source, range, raw).as_ref(),
+                "Saved by-id response failed integrity check"
+            );
+            pdf::validate_response(raw, account, doc, dir)?;
         } else {
-            pdf::validate(raw, account, Document::Multi(range), dir)
-                .context("Cannot verify saved range original; repair required")?;
-            pdf::publish(dir, Document::Multi(range), k.id, raw)?;
+            // Legacy and locally adopted originals must still prove printed identity.
+            pdf::validate(raw, account, doc, dir)?;
         }
+        pdf::publish_range(dir, account, range, raw)?;
         reconcile(db, range)?;
     }
     Ok(())

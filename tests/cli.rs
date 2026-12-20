@@ -248,9 +248,12 @@ mod statements {
     use super::*;
     // Minimal one-page synthetic statement with a real cross-reference table.
     fn pdf(account: &str, period: &str) -> Vec<u8> {
+        statement_pdf(account, period, "")
+    }
+    fn statement_pdf(account: &str, period: &str, identity: &str) -> Vec<u8> {
         use std::fmt::Write;
         let stream = format!(
-            "BT /F1 12 Tf 50 750 Td (Account: {account}/2010) Tj 0 -18 Td (Period: {period}) Tj ET\n"
+            "BT /F1 12 Tf 50 750 Td (Account: {account}/2010) Tj 0 -18 Td (Period: {period}) Tj 0 -18 Td ({identity}) Tj ET\n"
         );
         let mut document = String::from("%PDF-1.4\n");
         let mut xref = String::from("xref\n0 6\n0000000000 65535 f \n");
@@ -305,6 +308,249 @@ mod statements {
         db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
             .unwrap()
     }
+    const MULTI: &[&str] = &["--multi-month"];
+    const FIVE: &str = "2024-01-01 - 2024-05-31";
+    const NAME: &str = "range-2024-01-01_2024-05-31_fio-2024-17.pdf";
+    fn five(dir: &Path) -> Vec<u8> {
+        metadata(dir, 17, "2024-01-01", "2024-05-31");
+        fs::write(dir.join("lastStatement"), "017/2024").unwrap();
+        let raw = statement_pdf("123", FIVE, "Statement number: 017/2024");
+        fs::write(dir.join("2024-17.pdf"), &raw).unwrap();
+        raw
+    }
+
+    #[test]
+    fn range_opt_in_and_mixed_monthly_archive() {
+        let h = home();
+        let dir = h.path();
+        let files = account_dir(dir);
+        let jan = pdf("123", "2024-01-01 - 2024-01-31");
+        fs::write(files.join("2024-01-existing.pdf"), &jan).unwrap();
+        let raw = five(dir);
+        let invoke = |day: &str, flags: &[&str]| replay(dir, day, "2024-01", flags);
+        assert!(!invoke("2024-06-03", &[]).status.success());
+        assert_eq!(count(dir, "statement_ranges"), 0);
+        let meta = ok(invoke("2024-06-03", &["--multi-month", "--metadata-only"]));
+        assert!(meta.contains("verified") && meta.contains("2024-05-31"));
+        assert_eq!(count(dir, "statement_attempts"), 0);
+        fs::remove_file(dir.join("lastStatement")).unwrap();
+        fs::remove_file(dir.join("2024-17.json")).unwrap();
+        assert!(ok(invoke("2024-06-03", MULTI)).contains("archived"));
+        fs::remove_file(dir.join("2024-17.pdf")).unwrap();
+        assert!(ok(invoke("2024-06-03", MULTI)).contains("daily_limit"));
+        assert!(ok(invoke("2024-06-03", &[])).contains("daily_limit"));
+        assert_eq!(fs::read(files.join(NAME)).unwrap(), raw);
+        assert_eq!(fs::read_dir(&files).unwrap().count(), 2);
+        for table in [
+            "statements",
+            "statement_metadata",
+            "statement_latest",
+            "statement_unavailable",
+        ] {
+            assert_eq!(count(dir, table), 0);
+        }
+        // The range does not satisfy May, even after rolling back to monthly mode.
+        metadata(dir, 8, "2024-05-01", "2024-05-31");
+        let may = pdf("123", "2024-05-01 - 2024-05-31");
+        fs::write(dir.join("2024-8.pdf"), &may).unwrap();
+        assert!(ok(invoke("2024-06-04", &[])).contains("archived"));
+        assert_eq!(fs::read(files.join("2024-05-fio-8.pdf")).unwrap(), may);
+        assert_eq!(fs::read(files.join("2024-01-existing.pdf")).unwrap(), jan);
+        assert_eq!(fs::read(files.join(NAME)).unwrap(), raw);
+        assert_eq!(count(dir, "statement_attempts"), 2);
+    }
+
+    #[test]
+    fn annual_range_recheck_and_filesystem_only_replay() {
+        let h = home();
+        let dir = h.path();
+        let raw = statement_pdf("123", "2022-01-01 - 2022-12-31", "Statement no. 2022/4");
+        let name = "range-2022-01-01_2022-12-31_fio-2022-4.pdf";
+        let invoke = |dir: &Path, day: &str| replay(dir, day, "2022-01", MULTI);
+        metadata(dir, 4, "2022-01-01", "2022-12-31");
+        fs::write(dir.join("2022-4.pdf"), &raw).unwrap();
+        assert!(ok(invoke(dir, "2025-03-03")).contains("archived"));
+        fs::remove_file(dir.join("2022-4.pdf")).unwrap();
+        assert!(ok(invoke(dir, "2025-03-04")).contains("range_present"));
+        fs::remove_file(dir.join("lastStatement")).unwrap();
+        fs::remove_file(dir.join("2022-4.json")).unwrap();
+        assert!(ok(invoke(dir, "2025-03-04")).contains("range_present"));
+        assert!(!invoke(dir, "2025-03-05").status.success());
+        assert_eq!(count(dir, "statement_attempts"), 1);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+        assert_eq!(fs::read(dir.join("123").join(name)).unwrap(), raw);
+        let other = home();
+        let dir = other.path();
+        fs::write(account_dir(dir).join(name), &raw).unwrap();
+        metadata(dir, 4, "2022-01-01", "2022-12-31");
+        assert!(ok(invoke(dir, "2025-03-03")).contains("range_present"));
+        assert_eq!(count(dir, "statement_attempts"), 0);
+        assert_eq!(fs::read_dir(dir.join("123")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn range_recovery_preserves_tampered_paths_and_pending_attempt() {
+        let h = home();
+        let dir = h.path();
+        let raw = five(dir);
+        let invoke = || replay(dir, "2024-06-03", "2024-01", MULTI);
+        ok(invoke());
+        let target = dir.join("123").join(NAME);
+        fs::remove_file(&target).unwrap();
+        for f in ["lastStatement", "2024-17.json", "2024-17.pdf"] {
+            fs::remove_file(dir.join(f)).unwrap();
+        }
+        let db = Connection::open(dir.join("123.sqlite")).unwrap();
+        db.execute("UPDATE statement_attempts SET outcome='pending'", [])
+            .unwrap();
+        ok(invoke());
+        assert_eq!(fs::read(&target).unwrap(), raw);
+        db.query_row(
+            "SELECT 1 FROM statement_attempts WHERE outcome='archived'",
+            [],
+            |_| Ok(()),
+        )
+        .unwrap();
+        fs::write(&target, b"damaged").unwrap();
+        ok(invoke());
+        ok(invoke());
+        assert_eq!(fs::read(&target).unwrap(), b"damaged");
+        assert_eq!(
+            fs::read(target.with_file_name(NAME.replace(".pdf", "-1.pdf"))).unwrap(),
+            raw
+        );
+        assert_eq!(fs::read_dir(dir.join("123")).unwrap().count(), 2);
+        db.execute("UPDATE statement_ranges SET original=x'00'", [])
+            .unwrap();
+        assert!(!invoke().status.success());
+        assert_eq!(count(dir, "statement_attempts"), 1);
+    }
+
+    #[test]
+    fn range_cutoff_and_invalid_metadata() {
+        let h = home();
+        let dir = h.path();
+        five(dir);
+        let invoke = |day: &str| replay(dir, day, "2024-01", MULTI);
+        // The only available by-id file is for a different year. A future
+        // latest year must stop before any by-id access.
+        fs::write(dir.join("lastStatement"), "2025/17").unwrap();
+        for day in ["2024-06-03", "2025-01-03"] {
+            let output = invoke(day);
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("no closed month"));
+        }
+        five(dir);
+        assert!(!invoke("2024-05-31").status.success());
+        for (start, end) in [
+            ("2024-01-02", "2024-05-31"),
+            ("2024-01-01", "2024-05-30"),
+            ("2024-01-01", "2025-01-31"),
+            ("2024-05-01", "2024-04-30"),
+        ] {
+            metadata(dir, 17, start, end);
+            assert!(!invoke("2025-02-03").status.success());
+        }
+        assert_eq!(count(dir, "statement_ranges"), 0);
+        five(dir);
+        for day in ["2024-06-01", "2024-06-02"] {
+            assert!(ok(invoke(day)).contains("prague_cutoff"));
+        }
+        assert_eq!(count(dir, "statement_attempts"), 0);
+        assert!(ok(invoke("2024-06-03")).contains("archived"));
+        assert_eq!(count(dir, "statement_attempts"), 1);
+    }
+
+    #[test]
+    fn range_identity_cannot_be_rebound_or_borrowed() {
+        let h = home();
+        let dir = h.path();
+        let raw = five(dir);
+        let path = dir.join("2024-17.json");
+        let body: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let invoke = |day: &str| replay(dir, day, "2024-01", MULTI);
+        for (field, value) in [
+            ("accountId", "999"),
+            ("bankId", "9999"),
+            ("yearList", "2023"),
+            ("idList", "6"),
+        ] {
+            let mut bad = body.clone();
+            bad["accountStatement"]["info"][field] = value.into();
+            fs::write(&path, bad.to_string()).unwrap();
+            assert!(!invoke("2024-06-03").status.success());
+        }
+        assert_eq!(count(dir, "statement_ranges"), 0);
+        fs::write(&path, body.to_string()).unwrap();
+        assert!(ok(invoke("2024-06-03")).contains("archived"));
+        for start in ["2024-02-01", "2024-05-01"] {
+            metadata(dir, 17, start, "2024-05-31");
+            assert!(!invoke("2024-06-04").status.success());
+        }
+        assert_eq!(count(dir, "statement_attempts"), 1);
+        assert_eq!(count(dir, "statement_metadata"), 0);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+        assert_eq!(fs::read(dir.join("123").join(NAME)).unwrap(), raw);
+    }
+
+    #[test]
+    fn complete_monthly_inventory_does_not_hide_range_or_borrow_files() {
+        let h = home();
+        let dir = h.path();
+        let files = account_dir(dir);
+        let raw = five(dir);
+        let may = pdf("123", "2024-05-01 - 2024-05-31");
+        fs::write(files.join("2024-05-local.pdf"), &may).unwrap();
+        let wrong = statement_pdf("999", FIVE, "Statement number: 17/2024");
+        fs::write(files.join(NAME), &wrong).unwrap();
+        let invoke = |flags: &[&str]| replay(dir, "2024-06-03", "2024-05", flags);
+        assert!(ok(invoke(&[])).contains("covered"));
+        assert!(ok(invoke(MULTI)).contains("archived"));
+        assert_eq!(fs::read(files.join(NAME)).unwrap(), wrong);
+        assert_eq!(
+            fs::read(files.join(NAME.replace(".pdf", "-1.pdf"))).unwrap(),
+            raw
+        );
+        assert_eq!(fs::read(files.join("2024-05-local.pdf")).unwrap(), may);
+        assert_eq!(count(dir, "statement_attempts"), 1);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+    }
+
+    #[test]
+    fn range_pdf_requires_exact_identity_account_and_dates() {
+        let h = home();
+        let dir = h.path();
+        five(dir);
+        for (i, (account, period, identity)) in [
+            ("999", FIVE, "Statement number: 17/2024"),
+            (
+                "123",
+                "2024-01-01 - 2024-04-30",
+                "Statement number: 17/2024",
+            ),
+            ("123", FIVE, "Statement number: 18/2024"),
+            ("123", FIVE, "Statement number: 17/2023"),
+            ("123", FIVE, ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fs::write(
+                dir.join("2024-17.pdf"),
+                statement_pdf(account, period, identity),
+            )
+            .unwrap();
+            let day = format!("2024-06-{:02}", i + 3);
+            assert!(!replay(dir, &day, "2024-01", MULTI).status.success());
+            assert!(ok(replay(dir, &day, "2024-01", MULTI)).contains("daily_limit"));
+            assert_eq!(count(dir, "statement_attempts"), i + 1);
+        }
+        assert_eq!(fs::read_dir(dir.join("123")).unwrap().count(), 0);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+        five(dir);
+        assert!(ok(replay(dir, "2024-06-08", "2024-01", MULTI)).contains("archived"));
+    }
+
     #[test]
     fn existing_prefix_is_authoritative_without_sqlite() {
         let h = home();

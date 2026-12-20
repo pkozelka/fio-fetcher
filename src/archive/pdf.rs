@@ -1,4 +1,4 @@
-//! Only validated monthly originals count towards directory coverage.
+//! Only validated monthly originals count towards monthly coverage.
 use super::*;
 use chrono::Months;
 use regex::Regex;
@@ -49,23 +49,52 @@ pub(super) fn inventory(dir: &Path) -> Result<std::collections::BTreeMap<Date, V
     Ok(files)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Range {
+    pub start: Date,
+    pub end: Date,
+    pub year: i32,
+    pub number: u32,
+}
+
+impl Range {
+    pub fn stem(self) -> String {
+        format!(
+            "range-{}_{}_fio-{}-{}",
+            self.start, self.end, self.year, self.number
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Document {
+    Month(Date),
+    Multi(Range),
+}
+
+fn read_original(path: &Path) -> Result<Option<Vec<u8>>> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let m = f.metadata()?;
+    if !m.is_file()
+        || !owned(&m)
+        || m.mode() & 0o022 != 0
+        || m.nlink() != 1
+        || m.len() > 128 * 1024 * 1024
+    {
+        return Ok(None);
+    }
+    Ok(Some(bank::read_limited(f, 128 * 1024 * 1024)?))
+}
+
 pub(super) fn present(paths: &[PathBuf], account: &str, month: Date, dir: &Path) -> Result<bool> {
     for path in paths {
-        let f = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
-        let m = f.metadata()?;
-        if !m.is_file()
-            || !owned(&m)
-            || m.mode() & 0o022 != 0
-            || m.nlink() != 1
-            || m.len() > 128 * 1024 * 1024
-        {
+        let Some(raw) = read_original(path)? else {
             continue;
-        }
-        let raw = bank::read_limited(f, 128 * 1024 * 1024)?;
-        match validate(&raw, account, month, dir) {
+        };
+        match validate(&raw, account, Document::Month(month), dir) {
             Ok(()) => return Ok(true),
             Err(e) if e.is::<std::io::Error>() => return Err(e),
             Err(_) => continue,
@@ -74,19 +103,66 @@ pub(super) fn present(paths: &[PathBuf], account: &str, month: Date, dir: &Path)
     Ok(false)
 }
 
+// Filesystem-only recovery also requires the printed official identity.
+// Ignore collision suffixes, never accept a monthly filename as a range.
+pub(super) fn range_file(dir: &Path, account: &str, range: Range) -> Result<Option<Vec<u8>>> {
+    let stem = range.stem();
+    let mut found = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(&stem))
+            .and_then(|s| s.strip_suffix(".pdf"))
+        else {
+            continue;
+        };
+        if !suffix.is_empty()
+            && !suffix
+                .strip_prefix('-')
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Some(raw) = read_original(&entry.path())? else {
+            continue;
+        };
+        match validate(&raw, account, Document::Multi(range), dir) {
+            Ok(()) => {
+                ensure!(
+                    found.as_ref().is_none_or(|other| other == &raw),
+                    "Conflicting range originals"
+                );
+                found = Some(raw);
+            }
+            Err(e) if e.is::<std::io::Error>() => return Err(e),
+            Err(_) => continue,
+        }
+    }
+    Ok(found)
+}
+
 // Temp file and destination are on the same filesystem. A conflicting
 // unrelated or damaged file is never replaced, even after a concurrent create.
-pub(super) fn publish(dir: &Path, month: Date, id: u32, raw: &[u8]) -> Result<()> {
+pub(super) fn publish(dir: &Path, doc: Document, id: u32, raw: &[u8]) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(raw)?;
     tmp.as_file().sync_all()?;
+    let stem = match doc {
+        Document::Month(month) => format!("{}-fio-{id}", month.format("%Y-%m")),
+        Document::Multi(range) => range.stem(),
+    };
     for n in 0..100 {
         let suffix = if n == 0 {
             String::new()
         } else {
             format!("-{n}")
         };
-        let name = format!("{}-fio-{id}{suffix}.pdf", month.format("%Y-%m"));
+        let name = format!("{stem}{suffix}.pdf");
         match tmp.persist_noclobber(dir.join(name)) {
             Ok(_) => {
                 File::open(dir)?.sync_all()?;
@@ -99,7 +175,7 @@ pub(super) fn publish(dir: &Path, month: Date, id: u32, raw: &[u8]) -> Result<()
     anyhow::bail!("No safe PDF destination available")
 }
 
-pub(super) fn validate(raw: &[u8], account: &str, month: Date, dir: &Path) -> Result<()> {
+pub(super) fn validate(raw: &[u8], account: &str, doc: Document, dir: &Path) -> Result<()> {
     ensure!(
         raw.starts_with(b"%PDF-") && raw.trim_ascii_end().ends_with(b"%%EOF"),
         "Malformed PDF"
@@ -137,10 +213,32 @@ pub(super) fn validate(raw: &[u8], account: &str, month: Date, dir: &Path) -> Re
         Date::parse_from_str(&s.split_whitespace().collect::<String>(), "%d.%m.%Y")
             .or_else(|_| s.parse())
     };
+    let (start, end) = match doc {
+        Document::Month(month) => (month, (month + Months::new(1)).pred_opt().unwrap()),
+        Document::Multi(range) => {
+            let identity = Regex::new(
+                r"(?im)^[ \t]*(?:číslo výpisu|výpis č\.?|statement (?:number|no\.?))[ \t]*:?[ \t]*([0-9]{1,4})[ \t]*/[ \t]*([0-9]{1,4})[ \t]*\r?$",
+            )?;
+            let mut ids = identity.captures_iter(header);
+            let id = ids.next().context("Missing PDF statement identity")?;
+            let (year, number) = if id[1].len() == 4 {
+                (&id[1], &id[2])
+            } else {
+                (&id[2], &id[1])
+            };
+            ensure!(
+                ids.next().is_none()
+                    && year.len() == 4
+                    && number.len() <= 3
+                    && year.parse::<i32>()? == range.year
+                    && number.parse::<u32>()? == range.number,
+                "Unverified PDF statement identity"
+            );
+            (range.start, range.end)
+        }
+    };
     ensure!(
-        dates.len() == 1
-            && parse(&dates[0][1])? == month
-            && parse(&dates[0][2])? == (month + Months::new(1)).pred_opt().unwrap(),
+        dates.len() == 1 && parse(&dates[0][1])? == start && parse(&dates[0][2])? == end,
         "Unverified PDF period"
     );
     Ok(())

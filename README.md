@@ -97,7 +97,7 @@ Changed windows retain their earlier bytes in `period_revisions`. JSONL
 contains API events ordered by date and movement ID, with corrected currency
 and string amounts. Archive commands never need the legacy TOML config.
 
-## Monthly statements
+## Statements
 
 Run once per monitored account with the same private data directory used by
 sync. No manually maintained list is needed.
@@ -113,7 +113,7 @@ supply `--pdf-dir PATH` pointing directly at the owner-only directory for
 that account. Keep both paths consistent between runs. Poppler must be
 available at `/usr/bin/pdftotext`.
 
-### Coverage and recovery
+### Monthly coverage and recovery
 
 The PDF directory is the inventory. Only direct, regular, owner-held,
 single-link files named `YYYY-MM-*.pdf` are considered. Files writable by
@@ -145,6 +145,46 @@ originals. A file already published resolves an interrupted reservation.
 An invalid recovery copy stops the run for review. Keep both the database
 and the per-account directory in backups.
 
+### Optional multi-month originals
+
+Add `--multi-month` only to the per-account invocation that should archive
+longer originals. The default remains monthly. Use `--metadata-only` first
+to inspect the verified start and end dates without requesting a PDF.
+
+For an explicit latest year and number the opt-in accepts 2–12 complete
+consecutive calendar months. The official year must occur in the range.
+By-id metadata must confirm the same year, number, account and bank. The
+first page must also show the exact account, bank and period and a unique
+labeled statement number/year pair (for example `Statement number: 17/2024`
+or `Výpis č. 17/2024`). Unsupported layouts stop without publication.
+The final month must meet the same Prague day-3 cutoff. A range ending
+before `--from-month` is skipped. An overlapping range is kept intact.
+
+A synthetic five-month filename is
+`range-2024-01-01_2024-05-31_fio-2024-17.pdf`. Keep the generated name,
+including any collision suffix. The writer never splits an original.
+Monthly inventory and absence records are independent of these files.
+An overlapping standalone month can still be archived by its own ID.
+Even a complete monthly inventory permits checking for a latest range.
+
+The additive `statement_ranges` table stores verified identities, dates,
+source, the last Prague observation day and original bytes. A verified
+latest range is reused that day, including after restart. A subsequent
+day needs fresh discovery to establish the latest identity. A failed
+lookup leaves historical availability unresolved. There is no sweep
+through older IDs or inference about intervening monthly statements.
+`range_present` refers only to the identified original. `prague_cutoff`
+and `outside_range` spend no PDF attempt.
+
+Both modes use the same lock, rate limiter and daily attempt row. The
+range filename stem identifies a range attempt in the existing text
+column. The previous monthly writer ignores range filenames and the extra
+table. The new writer rejects reuse of a range ID for a monthly original.
+Opt-in runs recover missing files from verified bytes before discovery
+and can adopt a matching file after independent by-id confirmation.
+Conflicting valid bytes require review. Keep the database and directory
+together when backing up or rolling back.
+
 ### Discovery and isolated live checks
 
 [Fio section 5.2.6](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=8)
@@ -166,13 +206,14 @@ Ambiguous layouts, zero and extra components are rejected. Diagnostics omit
 response contents. Discovery never reads or changes a transaction cursor.
 
 The [official by-id JSON header](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=25)
-must independently confirm the account, bank, official year and number,
-and the exact first and last dates of one calendar month in that year.
+must independently confirm the account, bank, official year and number.
+Monthly discovery requires the exact first and last dates of one calendar
+month in that year.
 A bare number or a local hint can only authorize the exact requested gap.
 
-When `lastStatement` explicitly names an earlier year than the newest gap,
-the CLI verifies that pair by ID before limiting the scan to the confirmed
-latest month. Newer verified files or database history block a conflicting
+For a monthly statement, when `lastStatement` explicitly names an earlier
+year than the newest gap, the CLI verifies that pair by ID before limiting
+the scan to the confirmed latest month. Newer verified files or database history block a conflicting
 bound. SQLite records the month, year, number, Prague observation day and
 source in `statement_latest`. Live and fixture observations are separate.
 Only the same day's observation can narrow the scan. On the next Prague

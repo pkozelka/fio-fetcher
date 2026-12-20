@@ -1,8 +1,10 @@
 //! Month coverage comes from verified files. Only official by-id metadata
 //! can bind a missing month to the bank's annual statement number.
+mod ranges;
 use super::bank::{Request, Source, today};
 use super::*;
 use chrono::{Datelike, Months};
+use pdf::Document;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::json;
@@ -19,6 +21,9 @@ pub struct Statements {
     /// Earliest month to consider, YYYY-MM (inclusive).
     #[arg(long, default_value="1990-01", value_parser=parse_month)]
     from_month: Date,
+    /// Also archive verified latest originals spanning 2–12 complete months.
+    #[arg(long)]
+    multi_month: bool,
     /// Verify the mapping without attempting a PDF download.
     #[arg(long)]
     metadata_only: bool,
@@ -50,6 +55,11 @@ fn schema(db: &Connection) -> Result<()> {
     CREATE TABLE IF NOT EXISTS statement_unavailable(month TEXT PRIMARY KEY,evidence TEXT NOT NULL,recorded_day TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS statement_attempts(day TEXT PRIMARY KEY,month TEXT NOT NULL,number INTEGER NOT NULL,outcome TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS statement_metadata(month TEXT PRIMARY KEY,year INTEGER NOT NULL, number INTEGER NOT NULL, UNIQUE(year,number));
+    CREATE TABLE IF NOT EXISTS statement_ranges(
+        start TEXT NOT NULL, end TEXT NOT NULL, year INTEGER NOT NULL, number INTEGER NOT NULL,
+        observed_day TEXT NOT NULL, source TEXT NOT NULL, original BLOB,
+        PRIMARY KEY(year,number), UNIQUE(observed_day,source)
+    );
     CREATE TABLE IF NOT EXISTS statement_latest(
         observed_day TEXT NOT NULL, month TEXT NOT NULL, year INTEGER NOT NULL,
         number INTEGER NOT NULL, source TEXT NOT NULL, PRIMARY KEY(observed_day,source)
@@ -120,9 +130,9 @@ fn missing(
                 )
                 .optional()?;
             if let Some((id, raw)) = backup {
-                pdf::validate(&raw, account, month, dir)
+                pdf::validate(&raw, account, Document::Month(month), dir)
                     .context("Cannot verify saved original; repair required")?;
-                pdf::publish(dir, month, id, &raw)?;
+                pdf::publish(dir, Document::Month(month), id, &raw)?;
                 reconcile(db, month)?;
             } else if !confirmed_absent(db, month, day)? {
                 return Ok(Some(month));
@@ -166,6 +176,8 @@ enum Hint {
 
 enum Discovery {
     Ready(Date, Key),
+    Range(pdf::Range),
+    Covered,
     UpToLatest,
     Deferred(&'static str),
 }
@@ -223,7 +235,7 @@ fn latest(raw: &[u8], account: &str, requested_year: i32) -> Result<Hint> {
     Ok(Hint::Latest(hint))
 }
 
-fn binding(raw: &[u8], account: &str) -> Result<(Date, Key)> {
+fn binding(raw: &[u8], account: &str) -> Result<(Document, Key)> {
     #[derive(Deserialize)]
     struct Payload {
         #[serde(rename = "accountStatement")]
@@ -238,14 +250,17 @@ fn binding(raw: &[u8], account: &str) -> Result<(Date, Key)> {
     let info = &payload.statement.info;
     verify_account(info, account)?;
     let k = key(info)?;
-    let month = bank_date(&info["dateStart"]).context("Missing statement start")?;
-    ensure!(
-        month.day() == 1
-            && month.year() == k.year
-            && bank_date(&info["dateEnd"]) == (month + Months::new(1)).pred_opt(),
-        "Not a verified calendar month"
-    );
-    Ok((month, k))
+    let start = bank_date(&info["dateStart"]).context("Missing statement start")?;
+    let end = bank_date(&info["dateEnd"]).context("Missing statement end")?;
+    let doc = if start.day() == 1
+        && start.year() == k.year
+        && Some(end) == (start + Months::new(1)).pred_opt()
+    {
+        Document::Month(start)
+    } else {
+        Document::Multi(ranges::checked(start, end, k)?)
+    };
+    Ok((doc, k))
 }
 
 fn remember(db: &Connection, month: Date, k: Key) -> Result<()> {
@@ -253,7 +268,8 @@ fn remember(db: &Connection, month: Date, k: Key) -> Result<()> {
     let conflict: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM statements
          WHERE (month=?1 AND number<>?2)
-            OR (substr(month,1,4)=?3 AND number=?2 AND month<>?1))",
+            OR (substr(month,1,4)=?3 AND number=?2 AND month<>?1)
+            UNION ALL SELECT 1 FROM statement_ranges WHERE year=?3 AND number=?2)",
         params![month, k.id, k.year.to_string()],
         |r| r.get(0),
     )?;
@@ -316,7 +332,7 @@ impl Statements {
             );
             let (date, k) = binding(&bank::read_limited(f, 128 * 1024 * 1024)?, account)?;
             ensure!(
-                date == month,
+                matches!(date, Document::Month(m) if m == month),
                 "Supplied statement does not cover newest missing month"
             );
             return Ok(Some(k));
@@ -341,7 +357,13 @@ impl Statements {
         }
     }
 
-    fn verify_key(&self, db: &Connection, k: Key, day: Date) -> Result<Date> {
+    fn verify_key(&self, db: &Connection, k: Key, day: Date) -> Result<Document> {
+        // A year alone can sometimes rule out every closed period before a lookup.
+        let last_closed = day.with_day(1).unwrap() - Months::new(1);
+        ensure!(
+            k.year <= last_closed.year(),
+            "Statement year has no closed month yet"
+        );
         let raw = self
             .source
             .fetch(db, Request::StatementInfo(k.year, k.id), || {
@@ -354,7 +376,13 @@ impl Statements {
     }
 
     fn exact(&self, db: &Connection, month: Date, day: Date, k: Key) -> Result<Key> {
-        let actual = self.verify_key(db, k, day)?;
+        let Document::Month(actual) = self.verify_key(db, k, day)? else {
+            anyhow::bail!("Expected a monthly statement for this lookup");
+        };
+        Self::match_month(db, month, day, k, actual)
+    }
+
+    fn match_month(db: &Connection, month: Date, day: Date, k: Key, actual: Date) -> Result<Key> {
         // A later eligible binding can anchor a subsequent same-year probe.
         if actual > month && actual <= eligible(day) {
             remember(db, actual, k)?;
@@ -401,8 +429,14 @@ impl Statements {
 
     // Only today's explicit lastStatement identity plus an independently
     // matched by-id response can narrow the inventory scan.
-    fn older_latest(&self, db: &mut Connection, dir: &Path, day: Date, k: Key) -> Result<Date> {
-        let month = self.verify_key(db, k, day)?;
+    fn older_latest(
+        &self,
+        db: &mut Connection,
+        dir: &Path,
+        day: Date,
+        k: Key,
+        month: Date,
+    ) -> Result<Date> {
         self.check_bound(db, dir, day, month)?;
         let tx = db.transaction()?;
         remember(&tx, month, k)?;
@@ -416,7 +450,32 @@ impl Statements {
         Ok(month)
     }
 
-    fn discover(&self, db: &mut Connection, dir: &Path, gap: Date, day: Date) -> Result<Discovery> {
+    fn discover(
+        &self,
+        db: &mut Connection,
+        dir: &Path,
+        gap: Option<Date>,
+        day: Date,
+    ) -> Result<Discovery> {
+        if self.multi_month
+            && self.statement_info.is_none()
+            && let Some(range) = ranges::observed(db, day, self.provenance())?
+        {
+            return Ok(Discovery::Range(range));
+        }
+        let Some(gap) = gap else {
+            // Complete monthly inventory does not imply the latest range is present.
+            let raw = self
+                .source
+                .fetch(db, Request::LastStatement, || self.verify_day(day))?;
+            if let Hint::Latest(k) = latest(&raw, &self.local.account, eligible(day).year())?
+                && let Document::Multi(range) = self.verify_key(db, k, day)?
+            {
+                ranges::observe(db, range, day, self.provenance())?;
+                return Ok(Discovery::Range(range));
+            }
+            return Ok(Discovery::Covered);
+        };
         if let Some(k) = known(db, gap)? {
             return Ok(Discovery::Ready(gap, k));
         }
@@ -441,24 +500,36 @@ impl Statements {
                     .fetch(db, Request::LastStatement, || self.verify_day(day))?;
                 latest(&raw, &self.local.account, gap.year())?
             };
-            match hint {
-                Hint::Latest(k) if k.year < gap.year() => self.older_latest(db, dir, day, k)?,
-                Hint::Latest(k) if k.year > gap.year() => {
-                    let actual = self.verify_key(db, k, day)?;
-                    ensure!(
-                        actual < day.with_day(1).unwrap(),
-                        "Latest month has not closed"
-                    );
-                    return Ok(Discovery::Deferred(if actual > eligible(day) {
-                        "prague_cutoff"
-                    } else {
-                        "missing_annual_evidence"
-                    }));
+            let k = match hint {
+                Hint::Latest(k) => k,
+                Hint::Exact(k) => return Ok(Discovery::Ready(gap, self.exact(db, gap, day, k)?)),
+            };
+            let actual = match self.verify_key(db, k, day)? {
+                Document::Multi(range) => {
+                    ensure!(self.multi_month, "Not a verified calendar month");
+                    ranges::observe(db, range, day, self.provenance())?;
+                    return Ok(Discovery::Range(range));
                 }
-                Hint::Latest(k) | Hint::Exact(k) => {
-                    return Ok(Discovery::Ready(gap, self.exact(db, gap, day, k)?));
-                }
+                Document::Month(actual) => actual,
+            };
+            if k.year > gap.year() {
+                ensure!(
+                    actual < day.with_day(1).unwrap(),
+                    "Latest month has not closed"
+                );
+                return Ok(Discovery::Deferred(if actual > eligible(day) {
+                    "prague_cutoff"
+                } else {
+                    "missing_annual_evidence"
+                }));
             }
+            if k.year == gap.year() {
+                return Ok(Discovery::Ready(
+                    gap,
+                    Self::match_month(db, gap, day, k, actual)?,
+                ));
+            }
+            self.older_latest(db, dir, day, k, actual)?
         };
         // Re-run the actual directory/backup scan. The latest issued PDF
         // may already be present, or may predate the requested range.
@@ -482,15 +553,18 @@ impl Statements {
         let db = &mut archive.db;
         let dir = pdf::directory(&self.local, self.pdf_dir.as_deref())?;
         schema(db)?;
-        let Some(month) = missing(
+        if self.multi_month {
+            ranges::recover(db, &dir, &self.local.account, self.provenance())?;
+        }
+        let gap = missing(
             db,
             &dir,
             &self.local.account,
             day,
             self.from_month,
             eligible(day),
-        )?
-        else {
+        )?;
+        if gap.is_none() && (!self.multi_month || self.from_month > eligible(day)) {
             println!("{}", json!({"attempted":false,"status":"covered"}));
             return Ok(());
         };
@@ -503,8 +577,42 @@ impl Statements {
             println!("{}", json!({"attempted":false,"status":"daily_limit"}));
             return Ok(());
         }
-        let (month, k) = match self.discover(db, &dir, month, day)? {
-            Discovery::Ready(month, k) => (month, k),
+        let (doc, k, slot, label) = match self.discover(db, &dir, gap, day)? {
+            Discovery::Ready(month, k) => {
+                (Document::Month(month), k, month.to_string(), json!(month))
+            }
+            Discovery::Covered => {
+                println!("{}", json!({"attempted":false,"status":"covered"}));
+                return Ok(());
+            }
+            Discovery::Range(range) => {
+                let label = json!({"start":range.start,"end":range.end});
+                let status = if range.end.with_day(1).unwrap() > eligible(day) {
+                    Some("prague_cutoff")
+                } else if range.end < self.from_month {
+                    Some("outside_range")
+                } else if ranges::present(db, &dir, &self.local.account, range)? {
+                    Some("range_present")
+                } else {
+                    None
+                };
+                if let Some(status) = status {
+                    println!(
+                        "{}",
+                        json!({"attempted":false,"status":status,"range":label})
+                    );
+                    return Ok(());
+                }
+                (
+                    Document::Multi(range),
+                    Key {
+                        year: range.year,
+                        id: range.number,
+                    },
+                    range.stem(),
+                    label,
+                )
+            }
             Discovery::UpToLatest => {
                 println!("{}", json!({"attempted":false,"status":"up_to_latest"}));
                 return Ok(());
@@ -518,14 +626,19 @@ impl Statements {
             }
         };
         if self.metadata_only {
+            let field = match doc {
+                Document::Month(_) => "month",
+                Document::Multi(_) => "range",
+            };
             println!(
                 "{}",
-                json!({"attempted":false,"status":"verified","month":month})
+                json!({"attempted":false,"status":"verified",(field):label})
             );
             return Ok(());
         }
         let already_saved: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM statements WHERE substr(month,1,4)=? AND number=?)",
+            "SELECT EXISTS(SELECT 1 FROM statements WHERE substr(month,1,4)=?1 AND number=?2
+             UNION ALL SELECT 1 FROM statement_ranges WHERE year=?1 AND number=?2 AND original IS NOT NULL)",
             params![k.year.to_string(), k.id],
             |r| r.get(0),
         )?;
@@ -540,20 +653,25 @@ impl Statements {
         let raw = self.source.fetch(db, Request::Statement(k.year, k.id), || {
             self.verify_day(day)?;
             // Recheck after the rate-limit wait in case a file arrived meanwhile.
-            let files = pdf::inventory(&dir)?;
-            ensure!(
-                !pdf::present(
-                    files.get(&month).map_or(&[], Vec::as_slice),
-                    &self.local.account,
-                    month,
-                    &dir
-                )?,
-                "Statement appeared during discovery; replan"
-            );
+            let present = match doc {
+                Document::Month(month) => {
+                    let files = pdf::inventory(&dir)?;
+                    pdf::present(
+                        files.get(&month).map_or(&[], Vec::as_slice),
+                        &self.local.account,
+                        month,
+                        &dir,
+                    )?
+                }
+                Document::Multi(range) => {
+                    pdf::range_file(&dir, &self.local.account, range)?.is_some()
+                }
+            };
+            ensure!(!present, "Statement appeared during discovery; replan");
             self.verify_day(day)?;
             db.execute(
                 "INSERT INTO statement_attempts VALUES(?,?,?,'pending')",
-                params![day, month, k.id],
+                params![day, slot, k.id],
             )?;
             Ok(())
         });
@@ -573,7 +691,7 @@ impl Statements {
                 return Err(e);
             }
         };
-        if let Err(e) = pdf::validate(&raw, &self.local.account, month, &dir) {
+        if let Err(e) = pdf::validate(&raw, &self.local.account, doc, &dir) {
             outcome(if e.to_string() == "Malformed PDF" {
                 "malformed"
             } else {
@@ -583,13 +701,21 @@ impl Statements {
         }
         // Commit recovery bytes before publication. A crash on either side
         // of the rename is repaired locally before the next network decision.
-        db.execute(
-            "INSERT INTO statements VALUES(?,?,?,?)",
-            params![month, k.id, raw, day],
-        )?;
-        pdf::publish(&dir, month, k.id, &raw)?;
-        reconcile(db, month)?;
-        println!("{}", json!({"attempted":true,"archived":month}));
+        match doc {
+            Document::Month(month) => {
+                db.execute(
+                    "INSERT INTO statements VALUES(?,?,?,?)",
+                    params![month, k.id, raw, day],
+                )?;
+            }
+            Document::Multi(range) => ranges::save(db, range, &raw)?,
+        }
+        pdf::publish(&dir, doc, k.id, &raw)?;
+        match doc {
+            Document::Month(month) => reconcile(db, month)?,
+            Document::Multi(range) => ranges::reconcile(db, range)?,
+        }
+        println!("{}", json!({"attempted":true,"archived":label}));
         Ok(())
     }
 }

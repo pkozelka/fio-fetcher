@@ -303,6 +303,16 @@ mod statements {
         args.extend_from_slice(extra);
         run(dir, "statements", &args)
     }
+    // Local originals must not inherit group write access from a permissive umask.
+    fn write_local_pdf(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std::io::Result<()> {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?
+            .write_all(data.as_ref())
+    }
     fn account_dir(dir: &Path) -> std::path::PathBuf {
         let path = dir.join("123");
         fs::create_dir(&path).unwrap();
@@ -341,7 +351,7 @@ mod statements {
         let dir = h.path();
         let files = account_dir(dir);
         let jan = pdf("123", "2024-01-01 - 2024-01-31");
-        fs::write(files.join("2024-01-existing.pdf"), &jan).unwrap();
+        write_local_pdf(files.join("2024-01-existing.pdf"), &jan).unwrap();
         let raw = five(dir);
         let invoke = |day: &str, flags: &[&str]| replay(dir, day, "2024-01", flags);
         assert!(!invoke("2024-06-03", &[]).status.success());
@@ -397,7 +407,7 @@ mod statements {
         assert_eq!(fs::read(dir.join("123").join(name)).unwrap(), raw);
         let other = home();
         let dir = other.path();
-        fs::write(account_dir(dir).join(name), &raw).unwrap();
+        write_local_pdf(account_dir(dir).join(name), &raw).unwrap();
         metadata(dir, 4, "2022-01-01", "2022-12-31");
         assert!(ok(invoke(dir, "2025-03-03")).contains("range_present"));
         assert_eq!(count(dir, "statement_range_receipts"), 0);
@@ -520,9 +530,9 @@ mod statements {
         let files = account_dir(dir);
         let raw = five(dir);
         let may = pdf("123", "2024-05-01 - 2024-05-31");
-        fs::write(files.join("2024-05-local.pdf"), &may).unwrap();
+        write_local_pdf(files.join("2024-05-local.pdf"), &may).unwrap();
         let wrong = statement_pdf("999", FIVE, "Statement number: 17/2024");
-        fs::write(files.join(NAME), &wrong).unwrap();
+        write_local_pdf(files.join(NAME), &wrong).unwrap();
         let invoke = |flags: &[&str]| replay(dir, "2024-06-03", "2024-05", flags);
         assert!(ok(invoke(&[])).contains("covered"));
         assert!(ok(invoke(MULTI)).contains("archived"));
@@ -624,7 +634,7 @@ mod statements {
         five(dir);
         let files = account_dir(dir);
         let raw = fio_page("123/2010", FIVE, "");
-        fs::write(files.join(NAME), &raw).unwrap();
+        write_local_pdf(files.join(NAME), &raw).unwrap();
         fs::remove_file(dir.join("2024-17.pdf")).unwrap();
         let invoke = |day: &str| replay(dir, day, "2024-01", MULTI);
         assert!(!invoke("2024-06-03").status.success());
@@ -740,7 +750,7 @@ mod statements {
         let dir = h.path();
         let files = account_dir(dir);
         let original = pdf("00123", "01.12.2023 - 31.12.2023");
-        fs::write(files.join("2023-12-existing arbitrary name.pdf"), &original).unwrap();
+        write_local_pdf(files.join("2023-12-existing arbitrary name.pdf"), &original).unwrap();
         assert!(ok(replay(dir, "2024-01-03", "2023-12", &[])).contains("covered"));
         assert_eq!(count(dir, "statement_attempts"), 0);
         assert_eq!(count(dir, "statements"), 0);
@@ -758,16 +768,19 @@ mod statements {
             "2023-12-incomplete.pdf.part",
             "2023-11-wrong-name.pdf",
         ] {
-            fs::write(files.join(name), &original).unwrap();
+            write_local_pdf(files.join(name), &original).unwrap();
         }
+        let writable = files.join("2023-12-group-writable.pdf");
+        write_local_pdf(&writable, &original).unwrap();
+        private(&writable, 0o660);
         let collision = files.join("2023-12-fio-9.pdf");
-        fs::write(&collision, b"%PDF-1.4\nbroken\n%%EOF").unwrap();
-        fs::write(
+        write_local_pdf(&collision, b"%PDF-1.4\nbroken\n%%EOF").unwrap();
+        write_local_pdf(
             files.join("2023-12-other.pdf"),
             pdf("999", "2023-12-01 - 2023-12-31"),
         )
         .unwrap();
-        fs::write(
+        write_local_pdf(
             files.join("2023-12-wrong.pdf"),
             pdf("123", "2023-12-01 - 2023-12-30"),
         )
@@ -788,7 +801,7 @@ mod statements {
         fs::remove_file(dir.join("2023-9.pdf")).unwrap();
         assert!(ok(invoke()).contains("covered"));
         assert_eq!(count(dir, "statement_attempts"), 1);
-        assert_eq!(fs::read_dir(files).unwrap().count(), 9);
+        assert_eq!(fs::read_dir(files).unwrap().count(), 10);
     }
     #[test]
     fn day_three_and_newest_first_then_previous_number() {
@@ -1164,7 +1177,7 @@ mod statements {
         let dir = h.path();
         let files = account_dir(dir);
         let original = pdf("123", "2022-12-01 - 2022-12-31");
-        fs::write(files.join("2022-12-existing.pdf"), &original).unwrap();
+        write_local_pdf(files.join("2022-12-existing.pdf"), &original).unwrap();
         metadata(dir, 6, "2022-11-01", "2022-11-30");
         metadata(dir, 7, "2022-12-01", "2022-12-31");
         fs::write(
@@ -1190,7 +1203,7 @@ mod statements {
     fn archived_january_bound_does_not_invent_previous_annual_series() {
         let h = home();
         let dir = h.path();
-        fs::write(
+        write_local_pdf(
             account_dir(dir).join("2022-01-local.pdf"),
             pdf("123", "2022-01-01 - 2022-01-31"),
         )
@@ -1211,7 +1224,7 @@ mod statements {
         let dir = h.path();
         let files = account_dir(dir);
         metadata(dir, 1, "2022-01-01", "2022-01-31");
-        fs::write(
+        write_local_pdf(
             files.join("2023-02-issued.pdf"),
             pdf("123", "2023-02-01 - 2023-02-28"),
         )
@@ -1264,7 +1277,7 @@ mod statements {
         let h = home();
         let dir = h.path();
         let files = account_dir(dir);
-        fs::write(
+        write_local_pdf(
             files.join("2024-01-local.pdf"),
             pdf("123", "2024-01-01 - 2024-01-31"),
         )

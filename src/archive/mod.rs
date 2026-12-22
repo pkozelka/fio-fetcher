@@ -1,5 +1,7 @@
 //! Private SQLite archive. Every command holds the same advisory lock as the old writer.
 mod bank;
+mod config;
+mod diagnostics;
 mod import;
 mod pdf;
 mod statements;
@@ -8,6 +10,8 @@ mod sync;
 use crate::client::api::{bank_date, scalar};
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate as Date;
+pub use config::Location;
+pub use diagnostics::DiagnosticArgs;
 pub use import::Import;
 use rusqlite::{Connection, params};
 use serde_json::Value;
@@ -20,11 +24,8 @@ use std::{
 };
 pub use sync::SyncArgs;
 
-#[derive(clap::Args)]
 pub struct Local {
-    #[arg(long)]
     pub account: String,
-    #[arg(long)]
     pub data_dir: PathBuf,
 }
 

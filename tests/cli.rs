@@ -337,7 +337,7 @@ mod statements {
     const MULTI: &[&str] = &["--multi-month"];
     const FIVE: &str = "2024-01-01 - 2024-05-31";
     const NAME: &str = "range-2024-01-01_2024-05-31_fio-2024-17.pdf";
-    fn five(dir: &Path) -> Vec<u8> {
+    pub(super) fn five(dir: &Path) -> Vec<u8> {
         metadata(dir, 17, "2024-01-01", "2024-05-31");
         fs::write(dir.join("lastStatement"), "017/2024").unwrap();
         let raw = statement_pdf("123", FIVE, "Statement number: 017/2024");
@@ -1324,5 +1324,250 @@ mod statements {
         ok(invoke());
         assert!(!replay(dir, "2024-01-02", "2023-12", &[]).status.success());
         assert!(!dir.join("123.sqlite").exists());
+    }
+}
+
+mod profiles {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn named(h: &Path, cmd: &str, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_fio-fetcher"))
+            .env_clear()
+            .env("HOME", h)
+            .env("XDG_CONFIG_HOME", h)
+            .arg(cmd)
+            .args(["--profile", "example"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn setup(h: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let config_dir = h.join("fio-fetcher");
+        fs::create_dir(&config_dir).unwrap();
+        let data = config_dir.join("archive");
+        fs::create_dir(&data).unwrap();
+        private(&data, 0o700);
+        let pdf = config_dir.join("pdf");
+        fs::create_dir(&pdf).unwrap();
+        private(&pdf, 0o700);
+        let cfg = config_dir.join("archive.toml");
+        fs::write(
+            &cfg,
+            r#"
+[accounts.example]
+account_id = "123"
+data_dir = "archive"
+token_file = "unused-in-replay"
+pdf_dir = "pdf"
+"#,
+        )
+        .unwrap();
+        private(&cfg, 0o600);
+        (cfg, data)
+    }
+
+    #[test]
+    fn named_sync_and_statements_use_config_without_opening_token_for_replay() {
+        let h = home();
+        let (_, data) = setup(h.path());
+        let d = (chrono::Utc::now().date_naive() - chrono::Days::new(1)).to_string();
+        let response = h.path().join("fixture.json");
+        fs::write(
+            &response,
+            json!({"accountStatement":{"info":{
+            "accountId":"123","bankId":2010,"dateStart":d,"dateEnd":d
+        },"transactionList":null}})
+            .to_string(),
+        )
+        .unwrap();
+        let out: Value = serde_json::from_str(&ok(named(
+            h.path(),
+            "sync",
+            &[
+                "--response-file",
+                response.to_str().unwrap(),
+                "--from-date",
+                &d,
+                "--to-date",
+                &d,
+            ],
+        )))
+        .unwrap();
+        assert_eq!(out["completed_periods_this_run"], 1);
+        assert!(data.join("123.sqlite").exists());
+        assert!(!data.join("unused-in-replay").exists());
+        ok(named(
+            h.path(),
+            "statements",
+            &[
+                "--response-file",
+                h.path().to_str().unwrap(),
+                "--from-month",
+                "2025-01",
+                "--as-of",
+                "2025-01-03",
+            ],
+        ));
+        assert!(!data.join("123").exists());
+        assert!(
+            ok(named(
+                h.path(),
+                "statements",
+                &[
+                    "--response-file",
+                    h.path().to_str().unwrap(),
+                    "--from-month",
+                    "2025-01",
+                    "--as-of",
+                    "2025-01-03",
+                    "--pdf-dir",
+                    h.path().to_str().unwrap(),
+                ]
+            ))
+            .contains("covered")
+        );
+    }
+
+    #[test]
+    fn named_multi_month_metadata_and_next_day_replay_use_profile_paths() {
+        let h = home();
+        let dir = h.path();
+        let (cfg, data) = setup(dir);
+        let pdf_dir = cfg.parent().unwrap().join("pdf");
+        let raw = statements::five(dir);
+        let invoke = |day: &str, metadata_only: bool| -> Value {
+            let mut args = vec![
+                "--response-file",
+                dir.to_str().unwrap(),
+                "--multi-month",
+                "--from-month",
+                "2024-01",
+                "--as-of",
+                day,
+            ];
+            if metadata_only {
+                args.push("--metadata-only");
+            }
+            serde_json::from_str(&ok(named(dir, "statements", &args))).unwrap()
+        };
+        let metadata = invoke("2024-06-03", true);
+        assert_eq!(metadata["status"], "verified");
+        assert_eq!(
+            metadata["range"],
+            json!({"start":"2024-01-01","end":"2024-05-31"})
+        );
+        assert_eq!(fs::read_dir(&pdf_dir).unwrap().count(), 0);
+        assert_eq!(invoke("2024-06-03", false)["archived"], metadata["range"]);
+        fs::remove_file(dir.join("2024-17.pdf")).unwrap();
+        let replay = invoke("2024-06-04", true);
+        assert_eq!(replay["status"], "range_present");
+        assert_eq!(replay["attempted"], false);
+        assert_eq!(replay["range"], metadata["range"]);
+        let files = fs::read_dir(pdf_dir)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(fs::read(files[0].path()).unwrap(), raw);
+        assert!(!data.join("123").exists());
+        let db = Connection::open(data.join("123.sqlite")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM statement_attempts", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn wrong_profile_and_inline_secrets_are_rejected_without_echoing_values() {
+        let h = home();
+        let (cfg, data) = setup(h.path());
+        private(&cfg, 0o644);
+        let unsafe_config = named(h.path(), "migrate", &[]);
+        assert!(!unsafe_config.status.success());
+        assert!(String::from_utf8_lossy(&unsafe_config.stderr).contains("chmod 600"));
+        private(&cfg, 0o600);
+        let out = named(
+            h.path(),
+            "migrate",
+            &["--account", "123", "--data-dir", data.to_str().unwrap()],
+        );
+        assert!(!out.status.success());
+        fs::write(
+            &cfg,
+            "[accounts.other]\naccount_id='123'\ndata_dir='archive'",
+        )
+        .unwrap();
+        assert!(!named(h.path(), "migrate", &[]).status.success());
+        fs::write(&cfg, "[accounts.example]\naccount_id='123'\ndata_dir='archive'\ntoken='synthetic-private-marker'").unwrap();
+        let out = named(h.path(), "migrate", &[]);
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("synthetic-private-marker"));
+        assert!(!data.join("123.sqlite").exists());
+    }
+
+    #[test]
+    fn status_and_doctor_read_legacy_schema_without_migration() {
+        let h = home();
+        let (cfg, data) = setup(h.path());
+        let path = data.join("123.sqlite");
+        assert!(!named(h.path(), "status", &[]).status.success());
+        assert!(!path.exists());
+        let db = Connection::open(&path).unwrap();
+        private(&path, 0o600);
+        db.execute_batch(
+            "CREATE TABLE state(key TEXT PRIMARY KEY,value TEXT);
+            CREATE TABLE periods(start TEXT,end TEXT,observed_utc INTEGER);
+            CREATE TABLE transactions(id INTEGER PRIMARY KEY);
+            INSERT INTO transactions VALUES(1);",
+        )
+        .unwrap();
+        let today = chrono::Utc::now().date_naive();
+        let observed = chrono::Utc::now().timestamp();
+        for (start, end) in [
+            (today - chrono::Days::new(4), today - chrono::Days::new(3)),
+            (today - chrono::Days::new(2), today - chrono::Days::new(1)),
+            (today - chrono::Days::new(10), today - chrono::Days::new(9)),
+        ] {
+            db.execute(
+                "INSERT INTO periods VALUES(?,?,?)",
+                rusqlite::params![start, end, observed],
+            )
+            .unwrap();
+        }
+        let status: Value = serde_json::from_str(&ok(named(h.path(), "status", &[]))).unwrap();
+        assert_eq!(status["coverage"].as_array().unwrap().len(), 2);
+        assert_eq!(status["transaction_count"], 1);
+        assert_eq!(status["fresh"], true);
+        assert_eq!(status["schema_version"], 0);
+        assert_eq!(status["account_identity"], "unknown_legacy");
+        let missing = named(h.path(), "doctor", &[]);
+        assert!(!missing.status.success());
+        assert!(String::from_utf8_lossy(&missing.stdout).contains("inaccessible"));
+        let credential = cfg.parent().unwrap().join("unused-in-replay");
+        fs::write(&credential, "").unwrap(); // Empty is readable: doctor never reads credential content.
+        private(&credential, 0o600);
+        let doctor: Value = serde_json::from_str(&ok(named(h.path(), "doctor", &[]))).unwrap();
+        assert_eq!(doctor["archive"]["integrity"], "ok");
+        assert_eq!(doctor["credential_access"], "readable");
+        db.execute("UPDATE periods SET observed_utc=0", []).unwrap();
+        assert!(!named(h.path(), "doctor", &[]).status.success());
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+        assert!(!data.join("123.lock").exists());
+        db.execute_batch("PRAGMA user_version=1").unwrap();
+        assert!(!named(h.path(), "status", &[]).status.success());
+        db.execute("INSERT INTO state VALUES('archive_account',?)", ["456"])
+            .unwrap();
+        assert!(!named(h.path(), "status", &[]).status.success());
+        db.execute("UPDATE state SET value='123'", []).unwrap();
+        let status: Value = serde_json::from_str(&ok(named(h.path(), "status", &[]))).unwrap();
+        assert_eq!(status["account_identity"], "matches");
     }
 }

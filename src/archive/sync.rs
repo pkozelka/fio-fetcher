@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 #[derive(clap::Args)]
 pub struct SyncArgs {
     #[command(flatten)]
-    local: Local,
+    location: Location,
     #[command(flatten)]
     source: Source,
     #[arg(long)]
@@ -118,13 +118,16 @@ fn store(db: &mut Connection, account: &str, (a, b): Window, raw: &[u8]) -> Resu
 
 impl SyncArgs {
     pub fn run(self) -> Result<bool> {
+        let resolved = self.location.resolve()?;
+        let local = resolved.local;
+        let source = self.source.resolved(resolved.token_file)?;
         let today = today()?;
         let end = self.to_date.unwrap_or(today);
         ensure!(
             end <= today && (!self.historical || self.from_date.is_some()),
             "Historical sync requires --from-date; future dates are invalid"
         );
-        let mut archive = self.local.open(true)?;
+        let mut archive = local.open(true)?;
         let db = &mut archive.db;
         let saved: Option<Date> = db
             .query_row(
@@ -149,7 +152,7 @@ impl SyncArgs {
             self.replay_days,
         );
         ensure!(
-            !self.source.offline() || wants.len() <= 1,
+            !source.offline() || wants.len() <= 1,
             "Offline replay requires a single window"
         );
         if saved.is_none_or(|s| start < s) {
@@ -159,11 +162,11 @@ impl SyncArgs {
             )?;
         }
         for &(a, b) in &wants {
-            let raw = self.source.fetch(db, Request::Period(a, b), || Ok(()))?;
-            store(db, &self.local.account, (a, b), &raw)?;
+            let raw = source.fetch(db, Request::Period(a, b), || Ok(()))?;
+            store(db, &local.account, (a, b), &raw)?;
         }
         if self.jsonl {
-            self.local.export(db)?
+            local.export(db)?
         }
         let total: usize = db.query_row("SELECT count(*) FROM transactions", [], |r| r.get(0))?;
         let gaps = plan((start, end), today, &coverage(db)?, true, 0);

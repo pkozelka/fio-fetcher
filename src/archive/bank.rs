@@ -5,7 +5,7 @@ use std::io::Read;
 use std::time::Duration;
 
 #[derive(clap::Args)]
-#[group(required = true, multiple = false)]
+#[group(multiple = false)]
 pub struct Source {
     /// Owner-held read-only Fio credential.
     #[arg(long)]
@@ -13,6 +13,24 @@ pub struct Source {
     /// Offline replay. Supply a JSON file for sync or a fixture directory for statements.
     #[arg(long)]
     response_file: Option<PathBuf>,
+}
+
+impl Source {
+    pub(super) fn resolved(&self, configured: Option<PathBuf>) -> Result<Self> {
+        if self.offline() {
+            return Ok(Self {
+                token_file: None,
+                response_file: self.response_file.clone(),
+            });
+        }
+        let token_file = self.token_file.clone().or(configured).context(
+            "Specify --token-file or --response-file, or configure an account token_file",
+        )?;
+        Ok(Self {
+            token_file: Some(token_file),
+            response_file: None,
+        })
+    }
 }
 
 pub fn today() -> Result<Date> {
@@ -28,7 +46,7 @@ pub(super) fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     ensure!(data.len() as u64 <= limit, "Response too large");
     Ok(data)
 }
-fn token(path: &Path) -> Result<String> {
+pub(super) fn open_credential(path: &Path) -> Result<File> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -45,7 +63,10 @@ fn token(path: &Path) -> Result<String> {
                     .any(|p| p.metadata().is_ok_and(|m| private(&m)))),
         "Expected an owner-held private credential"
     );
-    let bytes = read_limited(f, 256)?;
+    Ok(f)
+}
+fn token(path: &Path) -> Result<String> {
+    let bytes = read_limited(open_credential(path)?, 256)?;
     let t = std::str::from_utf8(&bytes)
         .map_err(|_| anyhow::anyhow!("Invalid credential"))?
         .trim();

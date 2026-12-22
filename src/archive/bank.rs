@@ -5,7 +5,7 @@ use std::io::Read;
 use std::time::Duration;
 
 #[derive(clap::Args)]
-#[group(required = true, multiple = false)]
+#[group(multiple = false)]
 pub struct Source {
     /// Owner-held read-only Fio credential.
     #[arg(long)]
@@ -13,6 +13,24 @@ pub struct Source {
     /// Offline replay. Supply a JSON file for sync or a fixture directory for statements.
     #[arg(long)]
     response_file: Option<PathBuf>,
+}
+
+impl Source {
+    pub(super) fn resolved(&self, configured: Option<PathBuf>) -> Result<Self> {
+        if self.offline() {
+            return Ok(Self {
+                token_file: None,
+                response_file: self.response_file.clone(),
+            });
+        }
+        let token_file = self.token_file.clone().or(configured).context(
+            "Specify --token-file or --response-file, or configure an account token_file",
+        )?;
+        Ok(Self {
+            token_file: Some(token_file),
+            response_file: None,
+        })
+    }
 }
 
 pub fn today() -> Result<Date> {

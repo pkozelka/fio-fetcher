@@ -12,7 +12,7 @@ use serde_json::json;
 #[derive(clap::Args)]
 pub struct Statements {
     #[command(flatten)]
-    local: Local,
+    location: Location,
     #[command(flatten)]
     source: Source,
     /// Existing private per-account PDF directory (default DATA_DIR/ACCOUNT).
@@ -315,6 +315,28 @@ fn known(db: &Connection, month: Date) -> Result<Option<Key>> {
 }
 
 impl Statements {
+    pub fn run(self) -> Result<()> {
+        let resolved = self.location.resolve()?;
+        let source = self.source.resolved(resolved.token_file)?;
+        let pdf_dir = self.pdf_dir.clone().or(resolved.pdf_dir);
+        StatementRun {
+            opts: &self,
+            local: resolved.local,
+            source,
+            pdf_dir,
+        }
+        .run()
+    }
+}
+
+struct StatementRun<'a> {
+    opts: &'a Statements,
+    local: Local,
+    source: Source,
+    pdf_dir: Option<PathBuf>,
+}
+
+impl StatementRun<'_> {
     fn verify_day(&self, day: Date) -> Result<()> {
         ensure!(
             self.source.offline() || today()? == day,
@@ -325,7 +347,7 @@ impl Statements {
 
     fn local_hint(&self, db: &Connection, month: Date) -> Result<Option<Key>> {
         let account = &self.local.account;
-        if let Some(path) = &self.statement_info {
+        if let Some(path) = &self.opts.statement_info {
             let f = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -462,8 +484,8 @@ impl Statements {
         gap: Option<Date>,
         day: Date,
     ) -> Result<Discovery> {
-        if self.multi_month
-            && self.statement_info.is_none()
+        if self.opts.multi_month
+            && self.opts.statement_info.is_none()
             && let Some(range) = ranges::observed(db, day, self.provenance())?
         {
             return Ok(Discovery::Range(range));
@@ -511,7 +533,7 @@ impl Statements {
             };
             let actual = match self.verify_key(db, k, day)? {
                 Document::Multi(range) => {
-                    ensure!(self.multi_month, "Not a verified calendar month");
+                    ensure!(self.opts.multi_month, "Not a verified calendar month");
                     ranges::observe(db, range, day, self.provenance())?;
                     return Ok(Discovery::Range(range));
                 }
@@ -538,7 +560,14 @@ impl Statements {
         };
         // Re-run the actual directory/backup scan. The latest issued PDF
         // may already be present, or may predate the requested range.
-        let Some(month) = missing(db, dir, &self.local.account, day, self.from_month, bound)?
+        let Some(month) = missing(
+            db,
+            dir,
+            &self.local.account,
+            day,
+            self.opts.from_month,
+            bound,
+        )?
         else {
             return Ok(Discovery::UpToLatest);
         };
@@ -551,14 +580,14 @@ impl Statements {
         Ok(Discovery::Ready(month, self.exact(db, month, day, k)?))
     }
 
-    pub fn run(self) -> Result<()> {
-        let day = self.as_of.unwrap_or(today()?);
+    fn run(self) -> Result<()> {
+        let day = self.opts.as_of.unwrap_or(today()?);
         ensure!((1990..=9999).contains(&day.year()), "Invalid statement day");
         let mut archive = self.local.open(true)?;
         let db = &mut archive.db;
         let dir = pdf::directory(&self.local, self.pdf_dir.as_deref())?;
         schema(db)?;
-        if self.multi_month {
+        if self.opts.multi_month {
             ranges::recover(db, &dir, &self.local.account, self.provenance())?;
         }
         let gap = missing(
@@ -566,10 +595,10 @@ impl Statements {
             &dir,
             &self.local.account,
             day,
-            self.from_month,
+            self.opts.from_month,
             eligible(day),
         )?;
-        if gap.is_none() && (!self.multi_month || self.from_month > eligible(day)) {
+        if gap.is_none() && (!self.opts.multi_month || self.opts.from_month > eligible(day)) {
             println!("{}", json!({"attempted":false,"status":"covered"}));
             return Ok(());
         };
@@ -594,7 +623,7 @@ impl Statements {
                 let label = json!({"start":range.start,"end":range.end});
                 let status = if range.end.with_day(1).unwrap() > eligible(day) {
                     Some("prague_cutoff")
-                } else if range.end < self.from_month {
+                } else if range.end < self.opts.from_month {
                     Some("outside_range")
                 } else if ranges::present(db, &dir, &self.local.account, range)? {
                     Some("range_present")
@@ -630,7 +659,7 @@ impl Statements {
                 return Ok(());
             }
         };
-        if self.metadata_only {
+        if self.opts.metadata_only {
             let field = match doc {
                 Document::Month(_) => "month",
                 Document::Multi(_) => "range",

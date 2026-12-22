@@ -97,6 +97,32 @@ Changed windows retain their earlier bytes in `period_revisions`. JSONL
 contains API events ordered by date and movement ID, with corrected currency
 and string amounts. Archive commands never need the legacy TOML config.
 
+## Named archive accounts
+
+The private archive commands also accept `--profile NAME` instead of
+`--account NUMBER --data-dir PATH`. Use `~/.config/fio-fetcher/archive.toml`
+(on Linux under `$XDG_CONFIG_HOME` if set), or pass `--config PATH`.
+
+```toml
+[accounts.example]
+account_id = "123"
+data_dir = "/path/to/private/archive"
+token_file = "tokens/example-read"
+pdf_dir = "/path/to/private/statements"
+```
+
+Relative paths are relative to the TOML file, with no shell expansion.
+`token_file` and `pdf_dir` are optional; store only paths, never token values.
+Explicit `--token-file` or `--pdf-dir` overrides the corresponding setting.
+`--response-file` selects offline replay and ignores the configured token file.
+The older `fetch-account` and `list-accounts` commands still use their separate
+legacy `config.toml`. No cron entries are installed automatically.
+
+```sh
+fio-fetcher sync --profile example --jsonl
+fio-fetcher statements --profile example --from-month YYYY-MM
+```
+
 ## Statements
 
 Run once per monitored account with the same private data directory used by

@@ -6,7 +6,7 @@ use std::io::Read;
 #[derive(clap::Args)]
 pub struct Import {
     #[command(flatten)]
-    local: Local,
+    location: Location,
     #[arg(long)]
     csv: PathBuf,
     #[arg(long)]
@@ -89,10 +89,11 @@ fn parse(data: &[u8]) -> Result<Vec<(Date, String, String, Value)>> {
 
 impl Import {
     pub fn run(self) -> Result<()> {
-        self.local.validate()?;
+        let local = self.location.resolve()?.local;
+        local.validate()?;
         let path = self.csv.canonicalize()?;
         let rel = path
-            .strip_prefix(self.local.data_dir.canonicalize()?)?
+            .strip_prefix(local.data_dir.canonicalize()?)?
             .to_str()
             .context("Invalid source path")?;
         let pattern = regex::Regex::new(r"^Pohyby_na_uctu-([0-9]{1,10})_[0-9]{8}-[0-9]{8}\.csv$")?;
@@ -104,7 +105,7 @@ impl Import {
                         .to_str()
                         .unwrap_or_default()
                 )
-                .is_some_and(|c| c[1] == self.local.account),
+                .is_some_and(|c| c[1] == local.account),
             "Wrong CSV account or filename"
         );
         let mut raw = Vec::new();
@@ -125,7 +126,7 @@ impl Import {
             .collect();
         let first = rows.iter().map(|r| r.0).min();
         let last = rows.iter().map(|r| r.0).max();
-        let mut archive = self.local.open(true)?;
+        let mut archive = local.open(true)?;
         let tx = archive.db.transaction()?;
         let new=tx.execute("INSERT INTO csv_sources(sha256,source_path,account_label,row_count,first_day,last_day) VALUES(?,?,?,?,?,?) ON CONFLICT(sha256) DO NOTHING",params![hash,rel,self.label,rows.len(),first,last])?;
         // Old imports have only a digest. A matching re-import can safely supply the original.

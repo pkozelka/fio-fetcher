@@ -1326,3 +1326,130 @@ mod statements {
         assert!(!dir.join("123.sqlite").exists());
     }
 }
+
+mod profiles {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn named(h: &Path, cmd: &str, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_fio-fetcher"))
+            .env_clear()
+            .env("HOME", h)
+            .env("XDG_CONFIG_HOME", h)
+            .arg(cmd)
+            .args(["--profile", "example"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn setup(h: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let config_dir = h.join("fio-fetcher");
+        fs::create_dir(&config_dir).unwrap();
+        let data = config_dir.join("archive");
+        fs::create_dir(&data).unwrap();
+        private(&data, 0o700);
+        let pdf = config_dir.join("pdf");
+        fs::create_dir(&pdf).unwrap();
+        private(&pdf, 0o700);
+        let cfg = config_dir.join("archive.toml");
+        fs::write(
+            &cfg,
+            r#"
+[accounts.example]
+account_id = "123"
+data_dir = "archive"
+token_file = "unused-in-replay"
+pdf_dir = "pdf"
+"#,
+        )
+        .unwrap();
+        private(&cfg, 0o600);
+        (cfg, data)
+    }
+
+    #[test]
+    fn named_sync_and_statements_use_config_without_opening_token_for_replay() {
+        let h = home();
+        let (_, data) = setup(h.path());
+        let d = (chrono::Utc::now().date_naive() - chrono::Days::new(1)).to_string();
+        let response = h.path().join("fixture.json");
+        fs::write(
+            &response,
+            json!({"accountStatement":{"info":{
+            "accountId":"123","bankId":2010,"dateStart":d,"dateEnd":d
+        },"transactionList":null}})
+            .to_string(),
+        )
+        .unwrap();
+        let out: Value = serde_json::from_str(&ok(named(
+            h.path(),
+            "sync",
+            &[
+                "--response-file",
+                response.to_str().unwrap(),
+                "--from-date",
+                &d,
+                "--to-date",
+                &d,
+            ],
+        )))
+        .unwrap();
+        assert_eq!(out["completed_periods_this_run"], 1);
+        assert!(data.join("123.sqlite").exists());
+        assert!(!data.join("unused-in-replay").exists());
+        ok(named(
+            h.path(),
+            "statements",
+            &[
+                "--response-file",
+                h.path().to_str().unwrap(),
+                "--from-month",
+                "2025-01",
+                "--as-of",
+                "2025-01-03",
+            ],
+        ));
+        assert!(!data.join("123").exists());
+        assert!(
+            ok(named(
+                h.path(),
+                "statements",
+                &[
+                    "--response-file",
+                    h.path().to_str().unwrap(),
+                    "--from-month",
+                    "2025-01",
+                    "--as-of",
+                    "2025-01-03",
+                    "--pdf-dir",
+                    h.path().to_str().unwrap(),
+                ]
+            ))
+            .contains("covered")
+        );
+    }
+
+    #[test]
+    fn wrong_profile_and_inline_secrets_are_rejected_without_echoing_values() {
+        let h = home();
+        let (cfg, data) = setup(h.path());
+        let out = named(
+            h.path(),
+            "migrate",
+            &["--account", "123", "--data-dir", data.to_str().unwrap()],
+        );
+        assert!(!out.status.success());
+        fs::write(
+            &cfg,
+            "[accounts.other]\naccount_id='123'\ndata_dir='archive'",
+        )
+        .unwrap();
+        assert!(!named(h.path(), "migrate", &[]).status.success());
+        fs::write(&cfg, "[accounts.example]\naccount_id='123'\ndata_dir='archive'\ntoken='synthetic-private-marker'").unwrap();
+        let out = named(h.path(), "migrate", &[]);
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("synthetic-private-marker"));
+        assert!(!data.join("123.sqlite").exists());
+    }
+}

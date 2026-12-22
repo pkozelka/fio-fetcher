@@ -36,9 +36,9 @@ enum Commands {
     /// Import a private Internetbanking CSV with provenance.
     ImportCsv(archive::Import),
     /// Upgrade an existing private archive offline.
-    Migrate(archive::Local),
+    Migrate(archive::Location),
     /// Atomically regenerate private transaction JSONL offline.
-    ExportJsonl(archive::Local),
+    ExportJsonl(archive::Location),
     /// Fetch transactions for a specific account
     FetchAccount {
         /// Account ID to fetch (e.g. "2301234567")
@@ -249,9 +249,12 @@ fn run() -> Result<()> {
         }
         Commands::ImportCsv(a) => a.run()?,
         Commands::Migrate(a) => {
-            a.existing()?;
+            a.resolve()?.local.existing()?;
         }
-        Commands::ExportJsonl(a) => a.export(&a.existing()?.db)?,
+        Commands::ExportJsonl(a) => {
+            let local = a.resolve()?.local;
+            local.export(&local.existing()?.db)?;
+        }
         Commands::FetchAccount {
             account_id,
             token,

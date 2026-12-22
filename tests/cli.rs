@@ -337,7 +337,7 @@ mod statements {
     const MULTI: &[&str] = &["--multi-month"];
     const FIVE: &str = "2024-01-01 - 2024-05-31";
     const NAME: &str = "range-2024-01-01_2024-05-31_fio-2024-17.pdf";
-    fn five(dir: &Path) -> Vec<u8> {
+    pub(super) fn five(dir: &Path) -> Vec<u8> {
         metadata(dir, 17, "2024-01-01", "2024-05-31");
         fs::write(dir.join("lastStatement"), "017/2024").unwrap();
         let raw = statement_pdf("123", FIVE, "Statement number: 017/2024");
@@ -1427,6 +1427,57 @@ pdf_dir = "pdf"
                 ]
             ))
             .contains("covered")
+        );
+    }
+
+    #[test]
+    fn named_multi_month_metadata_and_next_day_replay_use_profile_paths() {
+        let h = home();
+        let dir = h.path();
+        let (cfg, data) = setup(dir);
+        let pdf_dir = cfg.parent().unwrap().join("pdf");
+        let raw = statements::five(dir);
+        let invoke = |day: &str, metadata_only: bool| -> Value {
+            let mut args = vec![
+                "--response-file",
+                dir.to_str().unwrap(),
+                "--multi-month",
+                "--from-month",
+                "2024-01",
+                "--as-of",
+                day,
+            ];
+            if metadata_only {
+                args.push("--metadata-only");
+            }
+            serde_json::from_str(&ok(named(dir, "statements", &args))).unwrap()
+        };
+        let metadata = invoke("2024-06-03", true);
+        assert_eq!(metadata["status"], "verified");
+        assert_eq!(
+            metadata["range"],
+            json!({"start":"2024-01-01","end":"2024-05-31"})
+        );
+        assert_eq!(fs::read_dir(&pdf_dir).unwrap().count(), 0);
+        assert_eq!(invoke("2024-06-03", false)["archived"], metadata["range"]);
+        fs::remove_file(dir.join("2024-17.pdf")).unwrap();
+        let replay = invoke("2024-06-04", true);
+        assert_eq!(replay["status"], "range_present");
+        assert_eq!(replay["attempted"], false);
+        assert_eq!(replay["range"], metadata["range"]);
+        let files = fs::read_dir(pdf_dir)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(fs::read(files[0].path()).unwrap(), raw);
+        assert!(!data.join("123").exists());
+        let db = Connection::open(data.join("123.sqlite")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM statement_attempts", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
         );
     }
 

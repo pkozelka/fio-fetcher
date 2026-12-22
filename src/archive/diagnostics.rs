@@ -77,8 +77,8 @@ impl Local {
             )
             .optional()?;
         ensure!(
-            stored.as_deref().is_none_or(|a| a == self.account),
-            "Wrong archive account"
+            stored.as_deref() == Some(self.account.as_str()) || (version == 0 && stored.is_none()),
+            "Archive account identity is missing or does not match"
         );
         let mut query = tx.prepare("SELECT start,end FROM periods ORDER BY start,end")?;
         let periods = query.query_map([], |r| Ok((r.get::<_, Date>(0)?, r.get::<_, Date>(1)?)))?;
@@ -108,6 +108,7 @@ impl Local {
                 .is_some_and(|t| (0..=max_age * 86400).contains(&(now - t).num_seconds()));
         Ok(json!({
             "schema_version": version, "coverage": windows, "transaction_count": total,
+            "account_identity": if stored.is_some() { "matches" } else { "unknown_legacy" },
             "last_observed_utc": last_success,
             "fresh": fresh,
             "max_age_days": max_age_days,

@@ -1434,6 +1434,11 @@ pdf_dir = "pdf"
     fn wrong_profile_and_inline_secrets_are_rejected_without_echoing_values() {
         let h = home();
         let (cfg, data) = setup(h.path());
+        private(&cfg, 0o644);
+        let unsafe_config = named(h.path(), "migrate", &[]);
+        assert!(!unsafe_config.status.success());
+        assert!(String::from_utf8_lossy(&unsafe_config.stderr).contains("chmod 600"));
+        private(&cfg, 0o600);
         let out = named(
             h.path(),
             "migrate",
@@ -1487,6 +1492,7 @@ pdf_dir = "pdf"
         assert_eq!(status["transaction_count"], 1);
         assert_eq!(status["fresh"], true);
         assert_eq!(status["schema_version"], 0);
+        assert_eq!(status["account_identity"], "unknown_legacy");
         let missing = named(h.path(), "doctor", &[]);
         assert!(!missing.status.success());
         assert!(String::from_utf8_lossy(&missing.stdout).contains("inaccessible"));
@@ -1504,5 +1510,13 @@ pdf_dir = "pdf"
             0
         );
         assert!(!data.join("123.lock").exists());
+        db.execute_batch("PRAGMA user_version=1").unwrap();
+        assert!(!named(h.path(), "status", &[]).status.success());
+        db.execute("INSERT INTO state VALUES('archive_account',?)", ["456"])
+            .unwrap();
+        assert!(!named(h.path(), "status", &[]).status.success());
+        db.execute("UPDATE state SET value='123'", []).unwrap();
+        let status: Value = serde_json::from_str(&ok(named(h.path(), "status", &[]))).unwrap();
+        assert_eq!(status["account_identity"], "matches");
     }
 }

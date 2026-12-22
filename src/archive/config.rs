@@ -57,8 +57,8 @@ impl Location {
                 .context("Cannot open archive configuration")?;
             let meta = file.metadata()?;
             ensure!(
-                meta.is_file() && owned(&meta) && meta.mode() & 0o022 == 0,
-                "Archive configuration must be an owner-held regular file"
+                meta.is_file() && private(&meta) && meta.nlink() == 1,
+                "Archive configuration must be an owner-only regular file (chmod 600)"
             );
             let raw = bank::read_limited(file, 64 * 1024)?;
             let raw =

@@ -111,6 +111,7 @@ token_file = "tokens/example-read"
 pdf_dir = "/path/to/private/statements"
 ```
 
+Keep this file owner-only (`chmod 600`), since paths and account IDs are private.
 Relative paths are relative to the TOML file, with no shell expansion.
 `token_file` and `pdf_dir` are optional; store only paths, never token values.
 Explicit `--token-file` or `--pdf-dir` overrides the corresponding setting.
@@ -126,7 +127,8 @@ fio-fetcher doctor --profile example --max-age-days 2
 ```
 
 `status` reports merged coverage windows, transaction count and most recent
-recorded observation. `doctor` also performs SQLite's quick integrity check
+recorded observation. Legacy archives without saved identity report
+`account_identity: unknown_legacy`. `doctor` also performs SQLite's quick integrity check
 and checks a configured or explicit credential file for safe accessibility,
 not its contents, validity or bank authorization. It exits nonzero for failed
 checks, missing coverage or stale data. Both commands are offline, do not migrate

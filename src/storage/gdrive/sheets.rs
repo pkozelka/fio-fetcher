@@ -176,7 +176,7 @@ impl GDriveStorage {
         }
         let token = self.get_access_token()?;
         let url = format!(
-            "{}/{}/values/{}!A:A:append?valueInputOption=USER_ENTERED&insertDataOption=OVERWRITE",
+            "{}/{}/values/{}!A:A:append?valueInputOption=RAW&insertDataOption=OVERWRITE",
             SHEETS_API_URL,
             spreadsheet_id,
             urlencoding::encode(sheet_name)

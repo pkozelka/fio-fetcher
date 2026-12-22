@@ -11,7 +11,7 @@ use crate::storage::TransactionStorage;
 pub struct FetchResult {
     pub id: i64,
     pub date: String,
-    pub amount: f64,
+    pub amount: serde_json::Number,
     pub currency: String,
     pub counter_account_name: String,
     pub comment: String,
@@ -36,21 +36,15 @@ pub fn fetch_transactions(
     storage: &mut dyn TransactionStorage,
     from: &NaiveDate,
     to: &NaiveDate,
+    expected_account: &str,
     limit: u32,
     json_output: bool,
 ) -> Result<Vec<FetchResult>> {
-    // Get account info first
-    let account_info = client.get_info(from, to)?;
-    log::info!(
-        "Account: {} ({}) — opening balance: {}, closing balance: {}",
-        account_info.account_id,
-        account_info.currency,
-        account_info.opening_balance,
-        account_info.closing_balance,
+    let (account_info, transactions) = client.get_period(from, to)?;
+    anyhow::ensure!(
+        account_info.account_id.trim_start_matches('0') == expected_account.trim_start_matches('0'),
+        "Fio returned a different account; nothing was stored"
     );
-
-    // Fetch transactions
-    let transactions = client.get_transactions(from, to)?;
     log::info!(
         "Fetched {} transactions for period {} to {}",
         transactions.len(),
@@ -74,7 +68,7 @@ pub fn fetch_transactions(
             results.push(FetchResult {
                 id: txn.id,
                 date: txn.date.format("%Y-%m-%d").to_string(),
-                amount: txn.amount,
+                amount: txn.amount.clone(),
                 currency: txn.currency.clone(),
                 counter_account_name: txn.counter_account_name.clone(),
                 comment: txn.comment.clone(),
@@ -96,7 +90,7 @@ pub fn fetch_transactions(
                 results.push(FetchResult {
                     id: txn.id,
                     date: txn.date.format("%Y-%m-%d").to_string(),
-                    amount: txn.amount,
+                    amount: txn.amount.clone(),
                     currency: txn.currency.clone(),
                     counter_account_name: txn.counter_account_name.clone(),
                     comment: txn.comment.clone(),
@@ -109,7 +103,7 @@ pub fn fetch_transactions(
                 results.push(FetchResult {
                     id: txn.id,
                     date: txn.date.format("%Y-%m-%d").to_string(),
-                    amount: txn.amount,
+                    amount: txn.amount.clone(),
                     currency: txn.currency.clone(),
                     counter_account_name: txn.counter_account_name.clone(),
                     comment: txn.comment.clone(),

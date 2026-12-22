@@ -5,9 +5,7 @@ use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-mod client;
-mod fetcher;
-mod storage;
+use fio_fetcher::{archive, client, fetcher, storage};
 
 use client::api::FioApiClient;
 use storage::TransactionStorage;
@@ -21,7 +19,7 @@ use storage::TransactionStorage;
 )]
 struct Cli {
     /// Increase verbosity (-v for info, -vv for debug)
-    #[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
+    #[arg(short = 'v', long = "verbose", global = true, action = clap::ArgAction::Count)]
     verbose: u8,
 
     #[command(subcommand)]
@@ -31,13 +29,23 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
+    /// Archive one confirmed monthly PDF per Prague day.
+    Statements(archive::Statements),
+    /// Resume private transaction history, replaying recent dates.
+    Sync(archive::SyncArgs),
+    /// Import a private Internetbanking CSV with provenance.
+    ImportCsv(archive::Import),
+    /// Upgrade an existing private archive offline.
+    Migrate(archive::Local),
+    /// Atomically regenerate private transaction JSONL offline.
+    ExportJsonl(archive::Local),
     /// Fetch transactions for a specific account
     FetchAccount {
         /// Account ID to fetch (e.g. "2301234567")
         account_id: String,
 
         /// FIO API token (or read from config / FIO_TOKEN env var)
-        #[arg(long, env = "FIO_TOKEN")]
+        #[arg(long, env = "FIO_TOKEN", hide_env_values = true)]
         token: Option<String>,
 
         /// Start date (YYYY-MM-DD). Auto-resumes from last known date if omitted.
@@ -110,7 +118,8 @@ fn load_config() -> Result<Config> {
     }
 
     let content = std::fs::read_to_string(&config_path)?;
-    let config: Config = toml::from_str(&content)?;
+    let config: Config =
+        toml::from_str(&content).map_err(|_| anyhow::anyhow!("Invalid Fio config"))?;
     Ok(config)
 }
 
@@ -200,7 +209,8 @@ fn init_logging(verbose: u8) {
     };
 
     env_logger::Builder::new()
-        .filter_level(level)
+        .filter_level(log::LevelFilter::Off)
+        .filter_module("fio_fetcher", level)
         .format_timestamp_secs()
         .init();
 }
@@ -211,10 +221,37 @@ fn parse_date(s: &str) -> Result<NaiveDate> {
 }
 
 fn main() -> Result<()> {
+    run().map_err(|error| {
+        // SQLite diagnostics (including trigger messages) and decoder errors
+        // can contain bank fields. Never print their source chains.
+        if error.is::<rusqlite::Error>() || error.is::<rusqlite::types::FromSqlError>() {
+            anyhow::anyhow!("Archive database operation failed")
+        } else if error.is::<serde_json::Error>() {
+            anyhow::anyhow!("Invalid archived JSON")
+        } else if error.is::<reqwest::Error>() {
+            anyhow::anyhow!("Network request failed")
+        } else {
+            error
+        }
+    })
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
     init_logging(cli.verbose);
 
     match cli.command {
+        Commands::Statements(a) => a.run()?,
+        Commands::Sync(a) => {
+            if !a.run()? {
+                std::process::exit(4)
+            }
+        }
+        Commands::ImportCsv(a) => a.run()?,
+        Commands::Migrate(a) => {
+            a.existing()?;
+        }
+        Commands::ExportJsonl(a) => a.export(&a.existing()?.db)?,
         Commands::FetchAccount {
             account_id,
             token,
@@ -229,6 +266,18 @@ fn main() -> Result<()> {
             json,
         } => {
             let config = load_config()?;
+            let account_id = config
+                .accounts
+                .iter()
+                .find(|a| a.name == account_id)
+                .map(|a| a.account_id.clone())
+                .unwrap_or(account_id);
+            anyhow::ensure!(
+                !account_id.is_empty()
+                    && account_id.len() <= 10
+                    && account_id.bytes().all(|x| x.is_ascii_digit()),
+                "Invalid Fio account number"
+            );
             let token = find_token_for_account(&config, &account_id, token)?;
 
             let to = match &to_date {
@@ -240,8 +289,8 @@ fn main() -> Result<()> {
 
             // Determine from_date: explicit > auto-resume from storage
             let from = match &from_date {
-                Some(s) => parse_date(s)?,
-                None => {
+                Some(s) if s != "auto" => parse_date(s)?,
+                _ => {
                     let storage = create_storage(
                         &storage,
                         &account_id,
@@ -276,8 +325,15 @@ fn main() -> Result<()> {
                 gdrive_impersonate.as_deref(),
             )?;
 
-            let results =
-                fetcher::fetch_transactions(&client, storage.as_mut(), &from, &to, limit, json)?;
+            let results = fetcher::fetch_transactions(
+                &client,
+                storage.as_mut(),
+                &from,
+                &to,
+                &account_id,
+                limit,
+                json,
+            )?;
 
             let stored = results
                 .iter()
@@ -298,6 +354,7 @@ fn main() -> Result<()> {
                 skipped,
                 failed
             );
+            anyhow::ensure!(failed == 0, "One or more transactions could not be stored");
         }
         Commands::ListAccounts => {
             let config = load_config()?;
@@ -308,21 +365,13 @@ fn main() -> Result<()> {
                 println!();
                 println!("[[accounts]]");
                 println!("name = \"my-account\"");
-                println!("token = \"your-fio-api-token\"");
+                println!("account_id = \"1234567890\"");
+                println!("token = \"<private token>\"");
             } else {
                 println!("Configured FIO accounts:");
                 println!();
                 for account in &config.accounts {
-                    let token_preview = if account.token.len() > 8 {
-                        format!(
-                            "{}...{}",
-                            &account.token[..4],
-                            &account.token[account.token.len() - 4..]
-                        )
-                    } else {
-                        "*".repeat(account.token.len())
-                    };
-                    println!("  {} (token: {})", account.name, token_preview);
+                    println!("  {}", account.name);
                 }
             }
         }

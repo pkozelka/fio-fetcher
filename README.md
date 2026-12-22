@@ -121,7 +121,16 @@ legacy `config.toml`. No cron entries are installed automatically.
 ```sh
 fio-fetcher sync --profile example --jsonl
 fio-fetcher statements --profile example --from-month YYYY-MM
+fio-fetcher status --profile example
+fio-fetcher doctor --profile example --max-age-days 2
 ```
+
+`status` reports merged coverage windows, transaction count and most recent
+recorded observation. `doctor` also performs SQLite's quick integrity check
+and checks a configured or explicit credential file for safe accessibility,
+not its contents, validity or bank authorization. It exits nonzero for failed
+checks, missing coverage or stale data. Both commands are offline, do not migrate
+the database, and can also use explicit `--account` and `--data-dir`.
 
 ## Statements
 

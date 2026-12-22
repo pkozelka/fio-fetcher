@@ -46,7 +46,7 @@ pub(super) fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     ensure!(data.len() as u64 <= limit, "Response too large");
     Ok(data)
 }
-fn token(path: &Path) -> Result<String> {
+pub(super) fn open_credential(path: &Path) -> Result<File> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -63,7 +63,10 @@ fn token(path: &Path) -> Result<String> {
                     .any(|p| p.metadata().is_ok_and(|m| private(&m)))),
         "Expected an owner-held private credential"
     );
-    let bytes = read_limited(f, 256)?;
+    Ok(f)
+}
+fn token(path: &Path) -> Result<String> {
+    let bytes = read_limited(open_credential(path)?, 256)?;
     let t = std::str::from_utf8(&bytes)
         .map_err(|_| anyhow::anyhow!("Invalid credential"))?
         .trim();

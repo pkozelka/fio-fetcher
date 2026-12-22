@@ -1452,4 +1452,57 @@ pdf_dir = "pdf"
         assert!(!String::from_utf8_lossy(&out.stderr).contains("synthetic-private-marker"));
         assert!(!data.join("123.sqlite").exists());
     }
+
+    #[test]
+    fn status_and_doctor_read_legacy_schema_without_migration() {
+        let h = home();
+        let (cfg, data) = setup(h.path());
+        let path = data.join("123.sqlite");
+        assert!(!named(h.path(), "status", &[]).status.success());
+        assert!(!path.exists());
+        let db = Connection::open(&path).unwrap();
+        private(&path, 0o600);
+        db.execute_batch(
+            "CREATE TABLE state(key TEXT PRIMARY KEY,value TEXT);
+            CREATE TABLE periods(start TEXT,end TEXT,observed_utc INTEGER);
+            CREATE TABLE transactions(id INTEGER PRIMARY KEY);
+            INSERT INTO transactions VALUES(1);",
+        )
+        .unwrap();
+        let today = chrono::Utc::now().date_naive();
+        let observed = chrono::Utc::now().timestamp();
+        for (start, end) in [
+            (today - chrono::Days::new(4), today - chrono::Days::new(3)),
+            (today - chrono::Days::new(2), today - chrono::Days::new(1)),
+            (today - chrono::Days::new(10), today - chrono::Days::new(9)),
+        ] {
+            db.execute(
+                "INSERT INTO periods VALUES(?,?,?)",
+                rusqlite::params![start, end, observed],
+            )
+            .unwrap();
+        }
+        let status: Value = serde_json::from_str(&ok(named(h.path(), "status", &[]))).unwrap();
+        assert_eq!(status["coverage"].as_array().unwrap().len(), 2);
+        assert_eq!(status["transaction_count"], 1);
+        assert_eq!(status["fresh"], true);
+        assert_eq!(status["schema_version"], 0);
+        let missing = named(h.path(), "doctor", &[]);
+        assert!(!missing.status.success());
+        assert!(String::from_utf8_lossy(&missing.stdout).contains("inaccessible"));
+        let credential = cfg.parent().unwrap().join("unused-in-replay");
+        fs::write(&credential, "").unwrap(); // Empty is readable: doctor never reads credential content.
+        private(&credential, 0o600);
+        let doctor: Value = serde_json::from_str(&ok(named(h.path(), "doctor", &[]))).unwrap();
+        assert_eq!(doctor["archive"]["integrity"], "ok");
+        assert_eq!(doctor["credential_access"], "readable");
+        db.execute("UPDATE periods SET observed_utc=0", []).unwrap();
+        assert!(!named(h.path(), "doctor", &[]).status.success());
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+        assert!(!data.join("123.lock").exists());
+    }
 }

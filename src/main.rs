@@ -39,6 +39,10 @@ enum Commands {
     Migrate(archive::Location),
     /// Atomically regenerate private transaction JSONL offline.
     ExportJsonl(archive::Location),
+    /// Show local coverage and freshness without contacting Fio.
+    Status(archive::Location),
+    /// Check local archive integrity, freshness and credential accessibility offline.
+    Doctor(archive::DiagnosticArgs),
     /// Fetch transactions for a specific account
     FetchAccount {
         /// Account ID to fetch (e.g. "2301234567")
@@ -255,6 +259,8 @@ fn run() -> Result<()> {
             let local = a.resolve()?.local;
             local.export(&local.existing()?.db)?;
         }
+        Commands::Status(a) => a.status()?,
+        Commands::Doctor(a) => a.run()?,
         Commands::FetchAccount {
             account_id,
             token,

@@ -1,4 +1,4 @@
-//! Verified latest ranges are independent originals, never monthly coverage.
+//! Each revalidated original covers its complete months without splitting the PDF.
 use super::*;
 use pdf::Range;
 
@@ -150,7 +150,30 @@ pub(super) fn reconcile(db: &Connection, range: Range) -> Result<()> {
 
 // Recover interrupted publications even if lastStatement has since moved on.
 // Validate one original at a time and never overwrite an occupied path.
-pub(super) fn recover(db: &Connection, dir: &Path, account: &str, source: &str) -> Result<()> {
+pub(super) fn recover(
+    db: &Connection,
+    dir: &Path,
+    account: &str,
+    source: &str,
+) -> Result<Vec<Range>> {
+    let mut verified = Vec::new();
+    visit(db, dir, account, source, |range, raw| {
+        pdf::publish_range(dir, account, range, raw)?;
+        reconcile(db, range)?;
+        verified.push(range);
+        Ok(())
+    })?;
+    Ok(verified)
+}
+
+// Only visit bytes that passed both provenance and PDF validation.
+pub(super) fn visit(
+    db: &Connection,
+    dir: &Path,
+    account: &str,
+    source: &str,
+    mut visitor: impl FnMut(Range, &[u8]) -> Result<()>,
+) -> Result<()> {
     let mut stmt = db.prepare(
         "SELECT r.start,r.end,r.year,r.number,r.original,p.source,p.sha256
          FROM statement_ranges r LEFT JOIN statement_range_receipts p USING(year,number)
@@ -173,8 +196,7 @@ pub(super) fn recover(db: &Connection, dir: &Path, account: &str, source: &str) 
             // Legacy and locally adopted originals must still prove printed identity.
             pdf::validate(raw, account, doc, dir)?;
         }
-        pdf::publish_range(dir, account, range, raw)?;
-        reconcile(db, range)?;
+        visitor(range, raw)?;
     }
     Ok(())
 }

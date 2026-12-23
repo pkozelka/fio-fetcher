@@ -442,7 +442,7 @@ mod statements {
         assert!(ok(invoke("2024-06-03", MULTI)).contains("archived"));
         fs::remove_file(dir.join("2024-17.pdf")).unwrap();
         assert!(ok(invoke("2024-06-03", MULTI)).contains("daily_limit"));
-        assert!(ok(invoke("2024-06-03", &[])).contains("daily_limit"));
+        assert!(ok(invoke("2024-06-03", &[])).contains("covered"));
         assert_eq!(fs::read(files.join(NAME)).unwrap(), raw);
         assert_eq!(fs::read_dir(&files).unwrap().count(), 2);
         for table in [
@@ -453,12 +453,15 @@ mod statements {
         ] {
             assert_eq!(count(dir, table), 0);
         }
-        // The range does not satisfy May, even after rolling back to monthly mode.
-        metadata(dir, 8, "2024-05-01", "2024-05-31");
-        let may = pdf("123", "2024-05-01 - 2024-05-31");
-        fs::write(dir.join("2024-8.pdf"), &may).unwrap();
-        assert!(ok(invoke("2024-06-04", &[])).contains("archived"));
-        assert_eq!(fs::read(files.join("2024-05-fio-8.pdf")).unwrap(), may);
+        // A revalidated range covers May even without a monthly file.
+        assert!(ok(invoke("2024-06-04", &[])).contains("covered"));
+        assert_eq!(count(dir, "statement_attempts"), 1);
+        // The next newly eligible month still has priority.
+        metadata(dir, 9, "2024-06-01", "2024-06-30");
+        let june = pdf("123", "2024-06-01 - 2024-06-30");
+        fs::write(dir.join("2024-9.pdf"), &june).unwrap();
+        assert!(ok(invoke("2024-07-03", MULTI)).contains("archived"));
+        assert_eq!(fs::read(files.join("2024-06-fio-9.pdf")).unwrap(), june);
         assert_eq!(fs::read(files.join("2024-01-existing.pdf")).unwrap(), jan);
         assert_eq!(fs::read(files.join(NAME)).unwrap(), raw);
         assert_eq!(count(dir, "statement_attempts"), 2);
@@ -475,9 +478,9 @@ mod statements {
         fs::write(dir.join("2022-4.pdf"), &raw).unwrap();
         assert!(ok(invoke(dir, "2025-03-03")).contains("archived"));
         fs::remove_file(dir.join("2022-4.pdf")).unwrap();
+        fs::remove_file(dir.join("2022-4.json")).unwrap();
         assert!(ok(invoke(dir, "2025-03-04")).contains("range_present"));
         fs::remove_file(dir.join("lastStatement")).unwrap();
-        fs::remove_file(dir.join("2022-4.json")).unwrap();
         assert!(ok(invoke(dir, "2025-03-04")).contains("range_present"));
         assert!(!invoke(dir, "2025-03-05").status.success());
         assert_eq!(count(dir, "statement_attempts"), 1);

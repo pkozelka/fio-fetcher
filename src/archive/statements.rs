@@ -123,6 +123,7 @@ fn missing(
     day: Date,
     first: Date,
     mut month: Date,
+    verified: &[pdf::Range],
 ) -> Result<Option<Date>> {
     let files = pdf::inventory(dir)?;
     while month >= first {
@@ -146,7 +147,9 @@ fn missing(
                     .context("Cannot verify saved original; repair required")?;
                 pdf::publish(dir, Document::Month(month), id, &raw)?;
                 reconcile(db, month)?;
-            } else if !confirmed_absent(db, month, day)? {
+            } else if !verified.iter().any(|r| r.start <= month && month <= r.end)
+                && !confirmed_absent(db, month, day)?
+            {
                 return Ok(Some(month));
             }
         }
@@ -484,6 +487,14 @@ impl StatementRun<'_> {
         })?;
         let (actual, verified) = binding(&raw, &self.local.account)?;
         ensure!(k == verified, "By-id identity mismatch");
+        if matches!(actual, Document::Month(_)) {
+            let conflict: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM statement_ranges WHERE year=? AND number=?)",
+                params![k.year, k.id],
+                |r| r.get(0),
+            )?;
+            ensure!(!conflict, "Monthly identity conflicts with verified range");
+        }
         self.verify_day(day)?;
         Ok(actual)
     }
@@ -563,12 +574,33 @@ impl StatementRun<'_> {
         Ok(month)
     }
 
+    // A fresh explicit latest pointer can identify an intact historical
+    // original. Never reuse metadata alone or infer the year of a bare hint.
+    fn latest_document(
+        &self,
+        db: &Connection,
+        k: Key,
+        day: Date,
+        verified: &[pdf::Range],
+    ) -> Result<Document> {
+        if self.opts.multi_month
+            && !self.opts.retry_locked
+            && let Some(range) = verified
+                .iter()
+                .find(|r| r.year == k.year && r.number == k.id && (day - r.end).num_days() >= 90)
+        {
+            return Ok(Document::Multi(*range));
+        }
+        self.verify_key(db, k, day)
+    }
+
     fn discover(
         &self,
         db: &mut Connection,
         dir: &Path,
         gap: Option<Date>,
         day: Date,
+        verified: &[pdf::Range],
     ) -> Result<Discovery> {
         if self.opts.multi_month
             && self.opts.statement_info.is_none()
@@ -580,7 +612,7 @@ impl StatementRun<'_> {
             // Complete monthly inventory does not imply the latest range is present.
             let raw = self.fetch(db, day, Request::LastStatement, || self.verify_day(day))?;
             if let Hint::Latest(k) = latest(&raw, &self.local.account, eligible(day).year())?
-                && let Document::Multi(range) = self.verify_key(db, k, day)?
+                && let Document::Multi(range) = self.latest_document(db, k, day, verified)?
             {
                 ranges::observe(db, range, day, self.provenance())?;
                 return Ok(Discovery::Range(range));
@@ -613,7 +645,7 @@ impl StatementRun<'_> {
                 Hint::Latest(k) => k,
                 Hint::Exact(k) => return Ok(Discovery::Ready(gap, self.exact(db, gap, day, k)?)),
             };
-            let actual = match self.verify_key(db, k, day)? {
+            let actual = match self.latest_document(db, k, day, verified)? {
                 Document::Multi(range) => {
                     ensure!(self.opts.multi_month, "Not a verified calendar month");
                     ranges::observe(db, range, day, self.provenance())?;
@@ -649,6 +681,7 @@ impl StatementRun<'_> {
             day,
             self.opts.from_month,
             bound,
+            verified,
         )?
         else {
             return Ok(Discovery::UpToLatest);
@@ -669,9 +702,7 @@ impl StatementRun<'_> {
         let db = &mut archive.db;
         let dir = pdf::directory(&self.local, self.pdf_dir.as_deref())?;
         schema(db)?;
-        if self.opts.multi_month {
-            ranges::recover(db, &dir, &self.local.account, self.provenance())?;
-        }
+        let verified = ranges::recover(db, &dir, &self.local.account, self.provenance())?;
         let gap = missing(
             db,
             &dir,
@@ -679,6 +710,7 @@ impl StatementRun<'_> {
             day,
             self.opts.from_month,
             eligible(day),
+            &verified,
         )?;
         if gap.is_none() && (!self.opts.multi_month || self.opts.from_month > eligible(day)) {
             println!("{}", json!({"attempted":false,"status":"covered"}));
@@ -693,7 +725,7 @@ impl StatementRun<'_> {
             println!("{}", json!({"attempted":false,"status":"daily_limit"}));
             return Ok(());
         }
-        let (doc, k, slot, label) = match self.discover(db, &dir, gap, day)? {
+        let (doc, k, slot, label) = match self.discover(db, &dir, gap, day, &verified)? {
             Discovery::Ready(month, k) => {
                 (Document::Month(month), k, month.to_string(), json!(month))
             }

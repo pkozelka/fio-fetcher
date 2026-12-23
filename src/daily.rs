@@ -26,9 +26,25 @@ struct Job {
 
 impl Daily {
     pub fn run(self) -> Result<()> {
+        // SAFETY: this dedicated CLI process only tightens permissions before launching children.
+        unsafe {
+            libc::umask(0o077);
+        }
         let path = dirs::config_dir()
             .context("Missing configuration directory")?
             .join("fio-fetcher/daily.toml");
+        use std::os::unix::fs::MetadataExt;
+        let check_private = |m: std::fs::Metadata| -> Result<()> {
+            ensure!(
+                m.is_file()
+                    && m.nlink() == 1
+                    && m.mode() & 0o077 == 0
+                    && m.uid() == unsafe { libc::getuid() },
+                "Expected a private file owned by this user"
+            );
+            Ok(())
+        };
+        check_private(path.symlink_metadata()?)?;
         let jobs: BTreeMap<String, Job> = toml::from_str(&std::fs::read_to_string(path)?)
             .map_err(|_| anyhow::anyhow!("Invalid daily configuration"))?;
         let name = self.profile.as_str();
@@ -68,6 +84,7 @@ impl Daily {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&job.log)?;
+        check_private(log.metadata()?)?;
         for args in [sync, statements] {
             let status = Command::new(&exe)
                 .args(args)

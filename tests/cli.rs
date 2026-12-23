@@ -1738,3 +1738,48 @@ fn offline_coverage_reports_a_gap_and_rejects_an_unverified_empty_period() {
     db.execute("UPDATE periods SET count=1", []).unwrap();
     assert!(!invoke().status.success());
 }
+
+#[test]
+fn daily_checks_the_plan_and_stops_on_sync_failure() {
+    let h = home();
+    let dir = h.path().join(".config/fio-fetcher");
+    fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("daily.toml");
+    let log = h.path().join("sync.log");
+    let daily = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fio-fetcher"))
+            .env_clear()
+            .env("HOME", h.path())
+            .args(["daily", "--profile", "test"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let write = |month: &str| {
+        fs::write(
+            &config,
+            format!("[test]\nlog = {:?}\nfrom_month = '{month}'\n", log),
+        )
+        .unwrap();
+        private(&config, 0o600);
+    };
+    write("2024-13");
+    assert!(!daily(&[]).status.success());
+    write("2024-10");
+    let plan = daily(&["--dry-run"]);
+    assert!(plan.status.success());
+    assert!(
+        String::from_utf8(plan.stdout)
+            .unwrap()
+            .contains("statements --profile test --from-month 2024-10")
+    );
+    assert!(!log.exists());
+    assert!(!daily(&[]).status.success());
+    let errors = fs::read_to_string(&log).unwrap();
+    assert_eq!(errors.matches("Error:").count(), 1);
+    assert!(!errors.contains("-ok-"));
+    assert_eq!(
+        fs::metadata(log).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}

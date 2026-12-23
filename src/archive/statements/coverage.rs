@@ -1,4 +1,5 @@
 //! Read-only monthly evidence. Never turn missing transactions into missing PDFs.
+mod balance;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -64,7 +65,7 @@ impl Activity {
 
 #[derive(Default)]
 struct Inventory {
-    originals: BTreeMap<(Date, Date), String>,
+    originals: BTreeMap<(Date, Date), Option<balance::Summary>>,
     rejected: usize,
 }
 impl Inventory {
@@ -73,8 +74,9 @@ impl Inventory {
             start.day() == 1 && start <= end && end.succ_opt().is_some_and(|d| d.day() == 1),
             "Invalid statement dates"
         );
-        if let Some(old) = self.originals.insert((start, end), header.to_owned()) {
-            ensure!(old == header, "Conflicting headers for one period");
+        let summary = balance::Summary::parse(header);
+        if let Some(old) = self.originals.insert((start, end), summary) {
+            ensure!(old == summary, "Conflicting summaries for one period");
         }
         Ok(())
     }
@@ -139,14 +141,21 @@ fn report(first: Date, day: Date, activity: &Activity, inventory: &Inventory) ->
         let complete = covered == end.day() as usize;
         let observed = activity.movements.range(m..=end).next().is_some();
         let pdf = inventory.originals.keys().any(|&(a, b)| a <= m && end <= b);
+        let flows = balance::flows(&inventory.originals, m, end);
+        let movements = match (observed, complete, flows) {
+            (_, _, "conflict") | (false, true, "nonzero") => "conflict",
+            (true, _, _) => "observed",
+            (false, true, _) => "zero",
+            _ => "unknown",
+        };
         months.push(
             json!({"month":m.format("%Y-%m").to_string(),"pdf_covered":pdf,
             "api_days":covered,"api_complete":complete,
-            "movements":if observed {"observed"} else if complete {"zero"} else {"unknown"}}),
+            "movements":movements,"pdf_flows":flows}),
         );
         m = m + Months::new(1);
     }
-    json!({"months":months,"rejected_files":inventory.rejected,"current_month_excluded":true})
+    json!({"months":months,"balances":balance::checks(&inventory.originals,first,day),"rejected_files":inventory.rejected,"current_month_excluded":true})
 }
 
 impl Coverage {
@@ -186,6 +195,29 @@ mod tests {
     use super::*;
     fn date(s: &str) -> Date {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn empty_original_is_covered_independently_of_api_activity() {
+        let start = date("2024-01-01");
+        let end = date("2024-02-29");
+        let day = date("2024-03-01");
+        let mut inventory = Inventory::default();
+        let header = "Měna účtu USD\nStarý zůstatek 1,00\nNový zůstatek 1,00\nNový zůstatek v CZK 23,00\nSuma příjmů 0,00\nSuma výdajů 0,00";
+        inventory.add(start, end, header).unwrap();
+        inventory.add(start, end, header).unwrap();
+        let mut activity = Activity::default();
+        activity.days.extend(start.iter_days().take(31));
+        let result = report(start, day, &activity, &inventory);
+        assert_eq!(result["balances"].as_array().unwrap().len(), 1);
+        assert_eq!(result["balances"][0]["arithmetic"], "match");
+        assert_eq!(result["balances"][0]["continuity"], "no_adjacent_statement");
+        for month in result["months"].as_array().unwrap() {
+            assert_eq!(month["pdf_covered"], true);
+            assert_eq!(month["pdf_flows"], "zero");
+        }
+        assert_eq!(result["months"][0]["movements"], "zero");
+        assert_eq!(result["months"][1]["movements"], "unknown");
     }
 
     #[test]

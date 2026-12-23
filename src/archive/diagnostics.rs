@@ -47,7 +47,7 @@ impl Location {
 }
 
 impl Local {
-    fn diagnose(&self, check_integrity: bool, max_age_days: u32) -> Result<Value> {
+    pub(super) fn read_only(&self) -> Result<Connection> {
         self.validate()?;
         let path = self.path("sqlite");
         let meta = path
@@ -57,11 +57,16 @@ impl Local {
             meta.is_file() && private(&meta) && meta.nlink() == 1,
             "Expected a private regular archive"
         );
-        let mut db = Connection::open_with_flags(
+        let db = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(db)
+    }
+
+    fn diagnose(&self, check_integrity: bool, max_age_days: u32) -> Result<Value> {
+        let mut db = self.read_only()?;
         let tx = db.transaction()?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!((0..=1).contains(&version), "Unsupported archive version");

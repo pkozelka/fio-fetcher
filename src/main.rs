@@ -39,6 +39,8 @@ enum Commands {
     Migrate(archive::Location),
     /// Atomically regenerate private transaction JSONL offline.
     ExportJsonl(archive::Location),
+    /// Audit monthly PDF and movement evidence offline, without changing the archive.
+    Coverage(archive::Coverage),
     /// Show local coverage and freshness without contacting Fio.
     Status(archive::Location),
     /// Check local archive integrity, freshness and credential accessibility offline.
@@ -259,6 +261,7 @@ fn run() -> Result<()> {
             let local = a.resolve()?.local;
             local.export(&local.existing()?.db)?;
         }
+        Commands::Coverage(a) => a.run()?,
         Commands::Status(a) => a.status()?,
         Commands::Doctor(a) => a.run()?,
         Commands::FetchAccount {

@@ -1,9 +1,11 @@
 //! Month coverage comes from verified files. Only official by-id metadata
 //! can bind a missing month to the bank's annual statement number.
+mod coverage;
 mod ranges;
 use super::bank::{Request, Source, today};
 use super::*;
 use chrono::{Datelike, Months};
+pub use coverage::Coverage;
 use pdf::Document;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
@@ -27,6 +29,9 @@ pub struct Statements {
     /// Verify the mapping without attempting a PDF download.
     #[arg(long)]
     metadata_only: bool,
+    /// Retry the specific blocked request after manually unlocking history in Fio.
+    #[arg(long)]
+    retry_locked: bool,
     /// Optional private official by-id JSON for an otherwise unresolved month.
     #[arg(long)]
     statement_info: Option<PathBuf>,
@@ -50,6 +55,10 @@ fn eligible(day: Date) -> Date {
 
 fn schema(db: &Connection) -> Result<()> {
     db.execute_batch("
+    CREATE TABLE IF NOT EXISTS statement_locks(
+        source TEXT NOT NULL, target TEXT NOT NULL, day TEXT NOT NULL,
+        PRIMARY KEY(source,target)
+    );
     CREATE TABLE IF NOT EXISTS statements(month TEXT PRIMARY KEY,number INTEGER NOT NULL,original BLOB NOT NULL,archived_day TEXT NOT NULL);
     CREATE UNIQUE INDEX IF NOT EXISTS statement_number ON statements(substr(month,1,4),number);
     CREATE TABLE IF NOT EXISTS statement_unavailable(month TEXT PRIMARY KEY,evidence TEXT NOT NULL,recorded_day TEXT NOT NULL);
@@ -116,6 +125,7 @@ fn missing(
     day: Date,
     first: Date,
     mut month: Date,
+    verified: &[pdf::Range],
 ) -> Result<Option<Date>> {
     let files = pdf::inventory(dir)?;
     while month >= first {
@@ -139,7 +149,9 @@ fn missing(
                     .context("Cannot verify saved original; repair required")?;
                 pdf::publish(dir, Document::Month(month), id, &raw)?;
                 reconcile(db, month)?;
-            } else if !confirmed_absent(db, month, day)? {
+            } else if !verified.iter().any(|r| r.start <= month && month <= r.end)
+                && !confirmed_absent(db, month, day)?
+            {
                 return Ok(Some(month));
             }
         }
@@ -326,8 +338,32 @@ impl Statements {
             pdf_dir,
         }
         .run()
+        .or_else(|error| {
+            let Some(wait) = error.downcast_ref::<Waiting>() else {
+                return Err(error);
+            };
+            println!(
+                "{}",
+                json!({"status":"waiting_for_unlock","attempted":wait.pdf_attempt,
+                "request":wait.kind,"cached":wait.cached,"http_status":422})
+            );
+            Ok(())
+        })
     }
 }
+
+#[derive(Debug)]
+struct Waiting {
+    kind: &'static str,
+    cached: bool,
+    pdf_attempt: bool,
+}
+impl std::fmt::Display for Waiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waiting for manual history unlock")
+    }
+}
+impl std::error::Error for Waiting {}
 
 struct StatementRun<'a> {
     opts: &'a Statements,
@@ -337,6 +373,63 @@ struct StatementRun<'a> {
 }
 
 impl StatementRun<'_> {
+    // A lock belongs to one endpoint and official key, never the whole account.
+    // Probe the moving latest pointer again tomorrow so new issues remain visible.
+    fn fetch(
+        &self,
+        db: &Connection,
+        day: Date,
+        request: Request,
+        before: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        let (kind, target) = match request {
+            Request::LastStatement => ("latest", "latest".to_owned()),
+            Request::StatementInfo(y, n) => ("metadata", format!("info/{y}/{n}")),
+            Request::Statement(y, n) => ("pdf", format!("pdf/{y}/{n}")),
+            Request::Period(..) => anyhow::bail!("Unexpected statement request"),
+        };
+        let source = self.provenance();
+        let lock: Option<Date> = db
+            .query_row(
+                "SELECT day FROM statement_locks WHERE source=? AND target=?",
+                params![source, target],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if !self.opts.retry_locked && lock.is_some_and(|d| kind != "latest" || d == day) {
+            return Err(Waiting {
+                kind,
+                cached: true,
+                pdf_attempt: false,
+            }
+            .into());
+        }
+        match self.source.fetch(db, request, before) {
+            Err(e) if bank::BankError::locked(&e) => {
+                db.execute(
+                    "INSERT OR REPLACE INTO statement_locks VALUES(?,?,?)",
+                    params![source, target, day],
+                )?;
+                Err(Waiting {
+                    kind,
+                    cached: false,
+                    pdf_attempt: kind == "pdf",
+                }
+                .into())
+            }
+            Ok(bytes) => {
+                if lock.is_some() {
+                    db.execute(
+                        "DELETE FROM statement_locks WHERE source=? AND target=?",
+                        params![source, target],
+                    )?;
+                }
+                Ok(bytes)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn verify_day(&self, day: Date) -> Result<()> {
         ensure!(
             self.source.offline() || today()? == day,
@@ -391,13 +484,36 @@ impl StatementRun<'_> {
             k.year <= last_closed.year(),
             "Statement year has no closed month yet"
         );
-        let raw = self
-            .source
-            .fetch(db, Request::StatementInfo(k.year, k.id), || {
-                self.verify_day(day)
-            })?;
+        // A new latest pointer still gets through. For an unchanged ID there
+        // is no reason to reload metadata en route to a known locked PDF.
+        if !self.opts.retry_locked
+            && !self.opts.metadata_only
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM statement_locks WHERE source=? AND target=?)",
+                params![self.provenance(), format!("pdf/{}/{}", k.year, k.id)],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(Waiting {
+                kind: "pdf",
+                cached: true,
+                pdf_attempt: false,
+            }
+            .into());
+        }
+        let raw = self.fetch(db, day, Request::StatementInfo(k.year, k.id), || {
+            self.verify_day(day)
+        })?;
         let (actual, verified) = binding(&raw, &self.local.account)?;
         ensure!(k == verified, "By-id identity mismatch");
+        if matches!(actual, Document::Month(_)) {
+            let conflict: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM statement_ranges WHERE year=? AND number=?)",
+                params![k.year, k.id],
+                |r| r.get(0),
+            )?;
+            ensure!(!conflict, "Monthly identity conflicts with verified range");
+        }
         self.verify_day(day)?;
         Ok(actual)
     }
@@ -477,12 +593,33 @@ impl StatementRun<'_> {
         Ok(month)
     }
 
+    // A fresh explicit latest pointer can identify an intact historical
+    // original. Never reuse metadata alone or infer the year of a bare hint.
+    fn latest_document(
+        &self,
+        db: &Connection,
+        k: Key,
+        day: Date,
+        verified: &[pdf::Range],
+    ) -> Result<Document> {
+        if self.opts.multi_month
+            && !self.opts.retry_locked
+            && let Some(range) = verified
+                .iter()
+                .find(|r| r.year == k.year && r.number == k.id && (day - r.end).num_days() >= 90)
+        {
+            return Ok(Document::Multi(*range));
+        }
+        self.verify_key(db, k, day)
+    }
+
     fn discover(
         &self,
         db: &mut Connection,
         dir: &Path,
         gap: Option<Date>,
         day: Date,
+        verified: &[pdf::Range],
     ) -> Result<Discovery> {
         if self.opts.multi_month
             && self.opts.statement_info.is_none()
@@ -492,11 +629,9 @@ impl StatementRun<'_> {
         }
         let Some(gap) = gap else {
             // Complete monthly inventory does not imply the latest range is present.
-            let raw = self
-                .source
-                .fetch(db, Request::LastStatement, || self.verify_day(day))?;
+            let raw = self.fetch(db, day, Request::LastStatement, || self.verify_day(day))?;
             if let Hint::Latest(k) = latest(&raw, &self.local.account, eligible(day).year())?
-                && let Document::Multi(range) = self.verify_key(db, k, day)?
+                && let Document::Multi(range) = self.latest_document(db, k, day, verified)?
             {
                 ranges::observe(db, range, day, self.provenance())?;
                 return Ok(Discovery::Range(range));
@@ -522,16 +657,14 @@ impl StatementRun<'_> {
             let hint = if let Some(k) = self.local_hint(db, gap)? {
                 Hint::Exact(k)
             } else {
-                let raw = self
-                    .source
-                    .fetch(db, Request::LastStatement, || self.verify_day(day))?;
+                let raw = self.fetch(db, day, Request::LastStatement, || self.verify_day(day))?;
                 latest(&raw, &self.local.account, gap.year())?
             };
             let k = match hint {
                 Hint::Latest(k) => k,
                 Hint::Exact(k) => return Ok(Discovery::Ready(gap, self.exact(db, gap, day, k)?)),
             };
-            let actual = match self.verify_key(db, k, day)? {
+            let actual = match self.latest_document(db, k, day, verified)? {
                 Document::Multi(range) => {
                     ensure!(self.opts.multi_month, "Not a verified calendar month");
                     ranges::observe(db, range, day, self.provenance())?;
@@ -567,6 +700,7 @@ impl StatementRun<'_> {
             day,
             self.opts.from_month,
             bound,
+            verified,
         )?
         else {
             return Ok(Discovery::UpToLatest);
@@ -587,9 +721,7 @@ impl StatementRun<'_> {
         let db = &mut archive.db;
         let dir = pdf::directory(&self.local, self.pdf_dir.as_deref())?;
         schema(db)?;
-        if self.opts.multi_month {
-            ranges::recover(db, &dir, &self.local.account, self.provenance())?;
-        }
+        let verified = ranges::recover(db, &dir, &self.local.account, self.provenance())?;
         let gap = missing(
             db,
             &dir,
@@ -597,6 +729,7 @@ impl StatementRun<'_> {
             day,
             self.opts.from_month,
             eligible(day),
+            &verified,
         )?;
         if gap.is_none() && (!self.opts.multi_month || self.opts.from_month > eligible(day)) {
             println!("{}", json!({"attempted":false,"status":"covered"}));
@@ -611,7 +744,7 @@ impl StatementRun<'_> {
             println!("{}", json!({"attempted":false,"status":"daily_limit"}));
             return Ok(());
         }
-        let (doc, k, slot, label) = match self.discover(db, &dir, gap, day)? {
+        let (doc, k, slot, label) = match self.discover(db, &dir, gap, day, &verified)? {
             Discovery::Ready(month, k) => {
                 (Document::Month(month), k, month.to_string(), json!(month))
             }
@@ -684,7 +817,7 @@ impl StatementRun<'_> {
             Path::new("/usr/bin/pdftotext").is_file(),
             "Poppler pdftotext required"
         );
-        let raw = self.source.fetch(db, Request::Statement(k.year, k.id), || {
+        let raw = self.fetch(db, day, Request::Statement(k.year, k.id), || {
             self.verify_day(day)?;
             // Recheck after the rate-limit wait in case a file arrived meanwhile.
             let present = match doc {
@@ -718,6 +851,12 @@ impl StatementRun<'_> {
         let raw = match raw {
             Ok(bytes) => bytes,
             Err(e) => {
+                if let Some(wait) = e.downcast_ref::<Waiting>() {
+                    if wait.pdf_attempt {
+                        outcome("waiting_for_unlock")?;
+                    }
+                    return Err(e);
+                }
                 outcome(
                     e.downcast_ref::<bank::BankError>()
                         .map_or("transient", |e| e.kind()),

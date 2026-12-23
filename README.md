@@ -41,7 +41,9 @@ To request older data, wait until the owner unlocks history in Fio, then use
 The archive records each covered window separately; after the unlock expires,
 repeat with the same date range and it will resume without assuming success.
 Exit 4 means part of the requested date range was outside the accessible
-window and has not been covered. No banking write endpoints are used.
+window and has not been covered. On HTTP 422, historical sync reports
+`waiting_for_unlock` and the uncovered periods with that same exit code.
+No banking write endpoints are used.
 
 ```sh
 cargo test --locked --test cli
@@ -150,6 +152,27 @@ supply `--pdf-dir PATH` pointing directly at the owner-only directory for
 that account. Keep both paths consistent between runs. Poppler must be
 available at `/usr/bin/pdftotext`.
 
+### Offline coverage and balances
+
+Run `fio-fetcher coverage --profile example --from-month 2025-01` on a
+bound v1 archive. This read-only JSON report excludes the open Prague month.
+It does not contact Fio, publish files or change the sync cursor.
+
+- `api_days` counts distinct days from revalidated original API responses.
+  `movements: zero` requires every day, no observed rows (including CSV and
+  historical imports) and no conflicting flow evidence. A gap without rows
+  stays unknown. Imported rows cannot fill gaps in API coverage.
+- `pdf_covered` uses verified originals independently of transaction counts.
+  `pdf_flows: zero` requires zero gross credits and debits with matching
+  arithmetic. A nonzero multi-month total cannot be allocated to one month.
+  An empty statement still counts as a PDF. Neither equal balances nor zero
+  movements establish that a statement was never issued.
+- `balances` checks opening plus credits plus signed debits against closing
+  in exact hundredths. Missing totals leave arithmetic unknown. Continuity
+  compares only unique immediately adjacent statements for the same account
+  and currency. No amount is printed. Review mismatches, conflicts and
+  `rejected_files` before relying on the inventory.
+
 ### Monthly coverage and recovery
 
 The PDF directory is the inventory. Only direct, regular, owner-held,
@@ -170,8 +193,17 @@ discovery failure or skipped statement number establishes absence.
 The account lock covers scanning, requests and publication. A reservation in
 `statement_attempts` precedes the PDF GET. Even a failed request or crash
 uses that Prague day's one PDF attempt. Metadata reads do not consume it.
-A failed candidate stays eligible on a later day. All live requests share
-sync's persistent 31-second spacing. Use a single archive per token.
+All live requests share sync's persistent 31-second spacing. Use a single
+archive per token.
+
+HTTP 422 returns `waiting_for_unlock` (exit 0 for statements) with the
+request kind, `cached` and `attempted`. This is pending work. The archive
+remembers blocked by-ID requests separately for each source and identity.
+The moving latest pointer can be checked again next Prague day, and a new
+issue takes priority. After manually unlocking history in Fio, run the
+same statements command with `--retry-locked` during the ten-minute window.
+Add `--metadata-only` to avoid a PDF GET. Neither flag resets the daily cap.
+Other errors still fail the command.
 
 After validation, SQLite retains the original response bytes as a recovery
 copy in `statements.original`. The writer syncs a private temporary file and
@@ -217,14 +249,18 @@ before `--from-month` is skipped. An overlapping range is kept intact.
 A synthetic five-month filename is
 `range-2024-01-01_2024-05-31_fio-2024-17.pdf`. Keep the generated name,
 including any collision suffix. The writer never splits an original.
-Monthly inventory and absence records are independent of these files.
-An overlapping standalone month can still be archived by its own ID.
+Both modes skip months covered by a revalidated range, including the
+required by-ID receipt for a numberless original. Existing overlapping
+monthly originals are preserved. No absence records are inferred.
 Even a complete monthly inventory permits checking for a latest range.
 
 The additive `statement_ranges` table stores verified identities, dates,
 source, the last Prague observation day and original bytes. A verified
 latest range is reused that day, including after restart. A subsequent
-day needs fresh discovery to establish the latest identity. A failed
+day needs fresh discovery to establish the latest identity. If the explicit
+latest year and number match a verified original ending at least 90 days
+ago, multi-month mode can reuse it without another historical metadata
+request. Use `--retry-locked` to request fresh verification. A failed
 lookup leaves historical availability unresolved. There is no sweep
 through older IDs or inference about intervening monthly statements.
 `range_present` refers only to the identified original. `prague_cutoff`

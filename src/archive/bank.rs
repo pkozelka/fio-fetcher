@@ -154,7 +154,12 @@ impl Source {
                 f.metadata()?.is_file(),
                 "Expected a regular offline response"
             );
-            return read_limited(f, LIMIT);
+            let bytes = read_limited(f, LIMIT)?;
+            // Reserved offline fixture, never interpreted in a live response.
+            if bytes.trim_ascii() == b"HTTP 422" {
+                return Err(BankError(422).into());
+            }
+            return Ok(bytes);
         }
         let secret = token(self.token_file.as_ref().context("Missing credential")?)?;
         let suffix = match request {
@@ -239,6 +244,9 @@ mod tests {
 #[derive(Debug)]
 pub struct BankError(u16);
 impl BankError {
+    pub fn locked(error: &anyhow::Error) -> bool {
+        matches!(error.downcast_ref::<Self>(), Some(Self(422)))
+    }
     pub fn kind(&self) -> &'static str {
         status_error(self.0)
     }

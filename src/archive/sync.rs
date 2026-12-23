@@ -161,8 +161,19 @@ impl SyncArgs {
                 [start],
             )?;
         }
-        for &(a, b) in &wants {
-            let raw = source.fetch(db, Request::Period(a, b), || Ok(()))?;
+        for (completed, &(a, b)) in wants.iter().enumerate() {
+            let raw = match source.fetch(db, Request::Period(a, b), || Ok(())) {
+                Err(e) if self.historical && bank::BankError::locked(&e) => {
+                    println!(
+                        "{}",
+                        json!({"status":"waiting_for_unlock","http_status":422,
+                        "completed_periods_this_run":completed,
+                        "uncovered_periods":plan((start,end),today,&coverage(db)?,true,0)})
+                    );
+                    return Ok(false);
+                }
+                result => result?,
+            };
             store(db, &local.account, (a, b), &raw)?;
         }
         if self.jsonl {

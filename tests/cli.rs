@@ -346,6 +346,84 @@ mod statements {
     }
 
     #[test]
+    fn locked_metadata_waits_for_explicit_retry_without_spending_pdf_attempt() {
+        let h = home();
+        let dir = h.path();
+        metadata(dir, 2, "2024-02-01", "2024-02-29");
+        fs::write(dir.join("2024-2.json"), "HTTP 422").unwrap();
+        let invoke = |day: &str, flags: &[&str]| -> serde_json::Value {
+            serde_json::from_str(&ok(replay(dir, day, "2024-02", flags))).unwrap()
+        };
+        let wait = invoke("2024-03-03", &[]);
+        assert_eq!(wait["status"], "waiting_for_unlock");
+        assert_eq!(wait["cached"], false);
+        fs::remove_file(dir.join("2024-2.json")).unwrap();
+        assert_eq!(invoke("2024-03-04", &[])["cached"], true);
+        assert_eq!(count(dir, "statement_attempts"), 0);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+        metadata(dir, 2, "2024-02-01", "2024-02-29");
+        assert_eq!(
+            invoke("2024-03-04", &["--retry-locked", "--metadata-only"])["status"],
+            "verified"
+        );
+        assert_eq!(count(dir, "statement_locks"), 0);
+    }
+
+    #[test]
+    fn locked_pdf_keeps_daily_cap_but_does_not_block_a_newer_issue() {
+        let h = home();
+        let dir = h.path();
+        metadata(dir, 2, "2024-02-01", "2024-02-29");
+        fs::write(dir.join("2024-2.pdf"), "HTTP 422").unwrap();
+        let invoke = |day: &str, flags: &[&str]| -> serde_json::Value {
+            serde_json::from_str(&ok(replay(dir, day, "2024-02", flags))).unwrap()
+        };
+        let wait = invoke("2024-03-03", &[]);
+        assert_eq!(wait["attempted"], true);
+        assert_eq!(wait["status"], "waiting_for_unlock");
+        assert_eq!(
+            invoke("2024-03-03", &["--retry-locked"])["status"],
+            "daily_limit"
+        );
+        fs::remove_file(dir.join("2024-2.pdf")).unwrap();
+        assert_eq!(invoke("2024-03-04", &[])["cached"], true);
+        assert_eq!(count(dir, "statement_attempts"), 1);
+        metadata(dir, 3, "2024-03-01", "2024-03-31");
+        fs::write(
+            dir.join("2024-3.pdf"),
+            pdf("123", "2024-03-01 - 2024-03-31"),
+        )
+        .unwrap();
+        assert_eq!(invoke("2024-04-03", &[])["archived"], "2024-03-01");
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+        fs::write(
+            dir.join("2024-2.pdf"),
+            pdf("123", "2024-02-01 - 2024-02-29"),
+        )
+        .unwrap();
+        assert_eq!(
+            invoke("2024-04-04", &["--retry-locked"])["archived"],
+            "2024-02-01"
+        );
+        assert_eq!(count(dir, "statement_locks"), 0);
+    }
+
+    #[test]
+    fn locked_latest_is_probed_again_next_day() {
+        let h = home();
+        let dir = h.path();
+        fs::write(dir.join("lastStatement"), "HTTP 422").unwrap();
+        assert!(ok(replay(dir, "2024-03-03", "2024-02", &[])).contains("waiting_for_unlock"));
+        fs::remove_file(dir.join("lastStatement")).unwrap();
+        assert!(ok(replay(dir, "2024-03-03", "2024-02", &[])).contains("waiting_for_unlock"));
+        metadata(dir, 2, "2024-02-01", "2024-02-29");
+        assert!(
+            ok(replay(dir, "2024-03-04", "2024-02", &["--metadata-only"])).contains("verified")
+        );
+        assert_eq!(count(dir, "statement_locks"), 0);
+    }
+
+    #[test]
     fn range_opt_in_and_mixed_monthly_archive() {
         let h = home();
         let dir = h.path();
@@ -1570,4 +1648,29 @@ pdf_dir = "pdf"
         let status: Value = serde_json::from_str(&ok(named(h.path(), "status", &[]))).unwrap();
         assert_eq!(status["account_identity"], "matches");
     }
+}
+
+#[test]
+fn historical_lock_reports_incomplete_without_changing_coverage() {
+    let h = home();
+    let f = h.path().join("locked");
+    fs::write(&f, "HTTP 422").unwrap();
+    let out = run(
+        h.path(),
+        "sync",
+        &[
+            "--historical",
+            "--from-date",
+            "2020-01-01",
+            "--to-date",
+            "2020-01-31",
+            "--response-file",
+            f.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(4));
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["status"], "waiting_for_unlock");
+    assert_eq!(result["completed_periods_this_run"], 0);
+    assert_eq!(result["uncovered_periods"][0][0], "2020-01-01");
 }

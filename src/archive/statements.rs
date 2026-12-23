@@ -27,6 +27,9 @@ pub struct Statements {
     /// Verify the mapping without attempting a PDF download.
     #[arg(long)]
     metadata_only: bool,
+    /// Retry the specific blocked request after manually unlocking history in Fio.
+    #[arg(long)]
+    retry_locked: bool,
     /// Optional private official by-id JSON for an otherwise unresolved month.
     #[arg(long)]
     statement_info: Option<PathBuf>,
@@ -50,6 +53,10 @@ fn eligible(day: Date) -> Date {
 
 fn schema(db: &Connection) -> Result<()> {
     db.execute_batch("
+    CREATE TABLE IF NOT EXISTS statement_locks(
+        source TEXT NOT NULL, target TEXT NOT NULL, day TEXT NOT NULL,
+        PRIMARY KEY(source,target)
+    );
     CREATE TABLE IF NOT EXISTS statements(month TEXT PRIMARY KEY,number INTEGER NOT NULL,original BLOB NOT NULL,archived_day TEXT NOT NULL);
     CREATE UNIQUE INDEX IF NOT EXISTS statement_number ON statements(substr(month,1,4),number);
     CREATE TABLE IF NOT EXISTS statement_unavailable(month TEXT PRIMARY KEY,evidence TEXT NOT NULL,recorded_day TEXT NOT NULL);
@@ -326,8 +333,32 @@ impl Statements {
             pdf_dir,
         }
         .run()
+        .or_else(|error| {
+            let Some(wait) = error.downcast_ref::<Waiting>() else {
+                return Err(error);
+            };
+            println!(
+                "{}",
+                json!({"status":"waiting_for_unlock","attempted":wait.pdf_attempt,
+                "request":wait.kind,"cached":wait.cached,"http_status":422})
+            );
+            Ok(())
+        })
     }
 }
+
+#[derive(Debug)]
+struct Waiting {
+    kind: &'static str,
+    cached: bool,
+    pdf_attempt: bool,
+}
+impl std::fmt::Display for Waiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waiting for manual history unlock")
+    }
+}
+impl std::error::Error for Waiting {}
 
 struct StatementRun<'a> {
     opts: &'a Statements,
@@ -337,6 +368,63 @@ struct StatementRun<'a> {
 }
 
 impl StatementRun<'_> {
+    // A lock belongs to one endpoint and official key, never the whole account.
+    // Probe the moving latest pointer again tomorrow so new issues remain visible.
+    fn fetch(
+        &self,
+        db: &Connection,
+        day: Date,
+        request: Request,
+        before: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        let (kind, target) = match request {
+            Request::LastStatement => ("latest", "latest".to_owned()),
+            Request::StatementInfo(y, n) => ("metadata", format!("info/{y}/{n}")),
+            Request::Statement(y, n) => ("pdf", format!("pdf/{y}/{n}")),
+            Request::Period(..) => anyhow::bail!("Unexpected statement request"),
+        };
+        let source = self.provenance();
+        let lock: Option<Date> = db
+            .query_row(
+                "SELECT day FROM statement_locks WHERE source=? AND target=?",
+                params![source, target],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if !self.opts.retry_locked && lock.is_some_and(|d| kind != "latest" || d == day) {
+            return Err(Waiting {
+                kind,
+                cached: true,
+                pdf_attempt: false,
+            }
+            .into());
+        }
+        match self.source.fetch(db, request, before) {
+            Err(e) if bank::BankError::locked(&e) => {
+                db.execute(
+                    "INSERT OR REPLACE INTO statement_locks VALUES(?,?,?)",
+                    params![source, target, day],
+                )?;
+                Err(Waiting {
+                    kind,
+                    cached: false,
+                    pdf_attempt: kind == "pdf",
+                }
+                .into())
+            }
+            Ok(bytes) => {
+                if lock.is_some() {
+                    db.execute(
+                        "DELETE FROM statement_locks WHERE source=? AND target=?",
+                        params![source, target],
+                    )?;
+                }
+                Ok(bytes)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn verify_day(&self, day: Date) -> Result<()> {
         ensure!(
             self.source.offline() || today()? == day,
@@ -391,11 +479,9 @@ impl StatementRun<'_> {
             k.year <= last_closed.year(),
             "Statement year has no closed month yet"
         );
-        let raw = self
-            .source
-            .fetch(db, Request::StatementInfo(k.year, k.id), || {
-                self.verify_day(day)
-            })?;
+        let raw = self.fetch(db, day, Request::StatementInfo(k.year, k.id), || {
+            self.verify_day(day)
+        })?;
         let (actual, verified) = binding(&raw, &self.local.account)?;
         ensure!(k == verified, "By-id identity mismatch");
         self.verify_day(day)?;
@@ -492,9 +578,7 @@ impl StatementRun<'_> {
         }
         let Some(gap) = gap else {
             // Complete monthly inventory does not imply the latest range is present.
-            let raw = self
-                .source
-                .fetch(db, Request::LastStatement, || self.verify_day(day))?;
+            let raw = self.fetch(db, day, Request::LastStatement, || self.verify_day(day))?;
             if let Hint::Latest(k) = latest(&raw, &self.local.account, eligible(day).year())?
                 && let Document::Multi(range) = self.verify_key(db, k, day)?
             {
@@ -522,9 +606,7 @@ impl StatementRun<'_> {
             let hint = if let Some(k) = self.local_hint(db, gap)? {
                 Hint::Exact(k)
             } else {
-                let raw = self
-                    .source
-                    .fetch(db, Request::LastStatement, || self.verify_day(day))?;
+                let raw = self.fetch(db, day, Request::LastStatement, || self.verify_day(day))?;
                 latest(&raw, &self.local.account, gap.year())?
             };
             let k = match hint {
@@ -684,7 +766,7 @@ impl StatementRun<'_> {
             Path::new("/usr/bin/pdftotext").is_file(),
             "Poppler pdftotext required"
         );
-        let raw = self.source.fetch(db, Request::Statement(k.year, k.id), || {
+        let raw = self.fetch(db, day, Request::Statement(k.year, k.id), || {
             self.verify_day(day)?;
             // Recheck after the rate-limit wait in case a file arrived meanwhile.
             let present = match doc {
@@ -718,6 +800,12 @@ impl StatementRun<'_> {
         let raw = match raw {
             Ok(bytes) => bytes,
             Err(e) => {
+                if let Some(wait) = e.downcast_ref::<Waiting>() {
+                    if wait.pdf_attempt {
+                        outcome("waiting_for_unlock")?;
+                    }
+                    return Err(e);
+                }
                 outcome(
                     e.downcast_ref::<bank::BankError>()
                         .map_or("transient", |e| e.kind()),

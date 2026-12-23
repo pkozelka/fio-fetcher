@@ -15,7 +15,7 @@ pub use diagnostics::DiagnosticArgs;
 pub use import::Import;
 use rusqlite::{Connection, params};
 use serde_json::Value;
-pub use statements::Statements;
+pub use statements::{Coverage, Statements};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,

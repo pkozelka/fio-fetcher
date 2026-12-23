@@ -1,9 +1,11 @@
 //! Month coverage comes from verified files. Only official by-id metadata
 //! can bind a missing month to the bank's annual statement number.
+mod coverage;
 mod ranges;
 use super::bank::{Request, Source, today};
 use super::*;
 use chrono::{Datelike, Months};
+pub use coverage::Coverage;
 use pdf::Document;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;

@@ -157,7 +157,7 @@ pub(super) fn recover(
     source: &str,
 ) -> Result<Vec<Range>> {
     let mut verified = Vec::new();
-    visit(db, dir, account, source, |range, raw| {
+    visit(db, dir, account, source, |range, raw, _| {
         pdf::publish_range(dir, account, range, raw)?;
         reconcile(db, range)?;
         verified.push(range);
@@ -172,7 +172,7 @@ pub(super) fn visit(
     dir: &Path,
     account: &str,
     source: &str,
-    mut visitor: impl FnMut(Range, &[u8]) -> Result<()>,
+    mut visitor: impl FnMut(Range, &[u8], &str) -> Result<()>,
 ) -> Result<()> {
     let mut stmt = db.prepare(
         "SELECT r.start,r.end,r.year,r.number,r.original,p.source,p.sha256
@@ -185,18 +185,18 @@ pub(super) fn visit(
         let range = checked(start, end, k)?;
         let raw = r.get_ref(4)?.as_blob()?;
         let doc = Document::Multi(range);
-        if let Some(saved_source) = r.get::<_, Option<String>>(5)? {
+        let header = if let Some(saved_source) = r.get::<_, Option<String>>(5)? {
             ensure!(
                 saved_source == source
                     && r.get_ref(6)?.as_blob()? == receipt(account, source, range, raw).as_ref(),
                 "Saved by-id response failed integrity check"
             );
-            pdf::validate_response(raw, account, doc, dir)?;
+            pdf::validate_response(raw, account, doc, dir)?
         } else {
             // Legacy and locally adopted originals must still prove printed identity.
-            pdf::validate(raw, account, doc, dir)?;
-        }
-        visitor(range, raw)?;
+            pdf::inspect(raw, account, doc, dir)?
+        };
+        visitor(range, raw, &header)?;
     }
     Ok(())
 }

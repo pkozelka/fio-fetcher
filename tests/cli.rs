@@ -1677,3 +1677,44 @@ fn historical_lock_reports_incomplete_without_changing_coverage() {
     assert_eq!(result["completed_periods_this_run"], 0);
     assert_eq!(result["uncovered_periods"][0][0], "2020-01-01");
 }
+
+#[test]
+fn offline_coverage_reports_a_gap_and_rejects_an_unverified_empty_period() {
+    let h = home();
+    let dir = h.path();
+    let fixture = dir.join("response");
+    for (a, b) in [
+        ("2024-01-01", "2024-01-18"),
+        ("2024-01-19", "2024-01-31"),
+        ("2024-02-02", "2024-02-29"),
+    ] {
+        fs::write(&fixture,serde_json::json!({"accountStatement":{"info":{"accountId":"123","bankId":"2010","dateStart":a,"dateEnd":b},"transactionList":null}}).to_string()).unwrap();
+        ok(run(
+            dir,
+            "sync",
+            &[
+                "--historical",
+                "--from-date",
+                a,
+                "--to-date",
+                b,
+                "--response-file",
+                fixture.to_str().unwrap(),
+            ],
+        ));
+    }
+    let file = dir.join("123.sqlite");
+    let original = fs::read(&file).unwrap();
+    let invoke = || run(dir, "coverage", &["--from-month", "2024-01"]);
+    let out = ok(invoke());
+    let data: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(data["months"][0]["movements"], "zero");
+    assert_eq!(data["months"][0]["pdf_covered"], false);
+    assert_eq!(data["months"][1]["movements"], "unknown");
+    assert_eq!(ok(invoke()), out);
+    assert_eq!(fs::read(&file).unwrap(), original);
+    assert!(!dir.join("123").exists());
+    let db = Connection::open(file).unwrap();
+    db.execute("UPDATE periods SET count=1", []).unwrap();
+    assert!(!invoke().status.success());
+}

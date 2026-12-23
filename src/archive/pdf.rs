@@ -72,7 +72,7 @@ pub(super) enum Document {
     Multi(Range),
 }
 
-fn read_original(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(super) fn read_original(path: &Path) -> Result<Option<Vec<u8>>> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -211,6 +211,10 @@ enum Origin {
 }
 
 pub(super) fn validate(raw: &[u8], account: &str, doc: Document, dir: &Path) -> Result<()> {
+    inspect(raw, account, doc, dir).map(drop)
+}
+
+pub(super) fn inspect(raw: &[u8], account: &str, doc: Document, dir: &Path) -> Result<String> {
     check_pdf(raw, account, doc, dir, Origin::Detached)
 }
 
@@ -220,11 +224,17 @@ pub(super) fn validate_response(
     account: &str,
     doc: Document,
     dir: &Path,
-) -> Result<()> {
+) -> Result<String> {
     check_pdf(raw, account, doc, dir, Origin::ByIdResponse)
 }
 
-fn check_pdf(raw: &[u8], account: &str, doc: Document, dir: &Path, origin: Origin) -> Result<()> {
+fn check_pdf(
+    raw: &[u8],
+    account: &str,
+    doc: Document,
+    dir: &Path,
+    origin: Origin,
+) -> Result<String> {
     ensure!(
         raw.starts_with(b"%PDF-") && raw.trim_ascii_end().ends_with(b"%%EOF"),
         "Malformed PDF"
@@ -273,7 +283,7 @@ fn check_pdf(raw: &[u8], account: &str, doc: Document, dir: &Path, origin: Origi
         dates.len() == 1 && parse(&dates[0][1])? == start && parse(&dates[0][2])? == end,
         "Unverified PDF period"
     );
-    Ok(())
+    Ok(header.to_owned())
 }
 
 // Detect labels independently of parsing their values. A broken or repeated

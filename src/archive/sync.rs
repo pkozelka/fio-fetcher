@@ -56,7 +56,11 @@ fn coverage(db: &Connection) -> Result<Vec<Window>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn store(db: &mut Connection, account: &str, (a, b): Window, raw: &[u8]) -> Result<()> {
+pub(super) fn decode(
+    account: &str,
+    (a, b): Window,
+    raw: &[u8],
+) -> Result<BTreeMap<i64, (Date, Value)>> {
     let mut value: Value =
         serde_json::from_slice(raw).map_err(|_| anyhow::anyhow!("Invalid bank JSON"))?;
     let stmt = value
@@ -88,6 +92,11 @@ fn store(db: &mut Connection, account: &str, (a, b): Window, raw: &[u8]) -> Resu
             );
         }
     }
+    Ok(records)
+}
+
+fn store(db: &mut Connection, account: &str, (a, b): Window, raw: &[u8]) -> Result<()> {
+    let records = decode(account, (a, b), raw)?;
     let tx = db.transaction()?;
     {
         let mut q = tx.prepare("SELECT id FROM transactions WHERE day BETWEEN ? AND ?")?;

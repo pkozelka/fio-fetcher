@@ -1,5 +1,6 @@
 //! fio-fetcher: CLI tool for fetching FIO Banka transactions and storing them locally or in Google Sheets.
 
+mod daily;
 use anyhow::Result;
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
@@ -29,6 +30,8 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
+    /// Sync a named profile and then archive statements using daily.toml.
+    Daily(daily::Daily),
     /// Archive one confirmed monthly PDF per Prague day.
     Statements(archive::Statements),
     /// Resume private transaction history, replaying recent dates.
@@ -247,6 +250,7 @@ fn run() -> Result<()> {
     init_logging(cli.verbose);
 
     match cli.command {
+        Commands::Daily(a) => a.run()?,
         Commands::Statements(a) => a.run()?,
         Commands::Sync(a) => {
             if !a.run()? {

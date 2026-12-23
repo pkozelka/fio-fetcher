@@ -555,3 +555,12 @@ cargo build --features gdrive
 ## License
 
 MIT
+## Scheduled archive runs
+
+Run `fio-fetcher daily --profile NAME` under umask 077. In the private
+configuration directory beside archive.toml, create daily.toml (mode 0600)
+with one table per profile. Set log to an absolute path and optionally set
+multi_month (boolean) and from_month (YYYY-MM string). Use --dry-run to
+inspect the plan offline. Sync must succeed before statements starts. Both
+append to the same log. A successful pair adds a timestamp with the build
+suffix from the installed fio-fetcher-REVISION filename.

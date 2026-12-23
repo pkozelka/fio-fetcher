@@ -409,6 +409,26 @@ mod statements {
     }
 
     #[test]
+    fn unchanged_locked_range_skips_by_id_until_unlocked() {
+        let h = home();
+        let dir = h.path();
+        five(dir);
+        fs::write(dir.join("2024-17.pdf"), "HTTP 422").unwrap();
+        let invoke = |day: &str, flags: &[&str]| ok(replay(dir, day, "2024-01", flags));
+        assert!(invoke("2024-06-03", MULTI).contains("waiting_for_unlock"));
+        fs::remove_file(dir.join("2024-17.json")).unwrap();
+        fs::remove_file(dir.join("2024-17.pdf")).unwrap();
+        let wait: serde_json::Value = serde_json::from_str(&invoke("2024-06-04", MULTI)).unwrap();
+        assert_eq!(wait["request"], "pdf");
+        assert_eq!(wait["cached"], true);
+        assert_eq!(count(dir, "statement_attempts"), 1);
+        five(dir);
+        assert!(invoke("2024-06-04", &["--multi-month", "--retry-locked"]).contains("archived"));
+        assert_eq!(count(dir, "statement_locks"), 0);
+        assert_eq!(count(dir, "statement_unavailable"), 0);
+    }
+
+    #[test]
     fn locked_latest_is_probed_again_next_day() {
         let h = home();
         let dir = h.path();

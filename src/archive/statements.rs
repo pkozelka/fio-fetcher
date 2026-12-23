@@ -484,6 +484,23 @@ impl StatementRun<'_> {
             k.year <= last_closed.year(),
             "Statement year has no closed month yet"
         );
+        // A new latest pointer still gets through. For an unchanged ID there
+        // is no reason to reload metadata en route to a known locked PDF.
+        if !self.opts.retry_locked
+            && !self.opts.metadata_only
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM statement_locks WHERE source=? AND target=?)",
+                params![self.provenance(), format!("pdf/{}/{}", k.year, k.id)],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(Waiting {
+                kind: "pdf",
+                cached: true,
+                pdf_attempt: false,
+            }
+            .into());
+        }
         let raw = self.fetch(db, day, Request::StatementInfo(k.year, k.id), || {
             self.verify_day(day)
         })?;

@@ -281,7 +281,7 @@ fn json_stdin_is_noninteractive_and_dry_is_explicit() {
     private(&h, "dummy", b"invalid");
     let r = invoke(&["--payment-token-file", "dummy"], raw);
     assert!(String::from_utf8_lossy(&r.stderr).contains("Invalid payment credential"));
-    assert_eq!(json_cmd(&h).output().unwrap().status.code(), Some(2));
+    assert!(!json_cmd(&h).output().unwrap().status.success());
     assert!(
         invoke(&["--dry", "--payment-token-file", "dummy"], raw)
             .status
@@ -409,6 +409,35 @@ fn external_id_prefix_is_exact_and_unicode_safe() {
         input(&h, a.clone());
         assert!(
             !json_cmd(&h)
+                .args(["--dry", "--input", "in.json"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn payment_settings_are_separate_and_account_bound() {
+    let h = fixture();
+    input(&h, order());
+    let invoke = || json_cmd(&h).args(["--input", "in.json"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&invoke().stderr).contains("payments.toml"));
+    private(&h, "dummy", b"invalid");
+    for (account, error) in [
+        ("1000000021", "account mismatch"),
+        ("1000000005", "Invalid payment credential"),
+    ] {
+        private(
+            &h,
+            "payments.toml",
+            format!("[accounts.demo]\naccount_id='{account}'\npayment_token_file='dummy'\n")
+                .as_bytes(),
+        );
+        assert!(String::from_utf8_lossy(&invoke().stderr).contains(error));
+        assert!(
+            json_cmd(&h)
                 .args(["--dry", "--input", "in.json"])
                 .output()
                 .unwrap()

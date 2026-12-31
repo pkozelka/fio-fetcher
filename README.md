@@ -17,7 +17,19 @@ CLI to fetch Czech FIO banka transactions via their REST API and store them loca
 
 **Both commands upload to Fio by default. Add `--dry` for offline preview.**
 Neither command prompts. An upload requires a named CZK profile and a
-dedicated private `--payment-token-file` with payment import permission.
+dedicated private token with payment import permission. Pass the file via
+`--payment-token-file` or configure it in a separate owner-only
+`payments.toml` alongside `archive.toml` (also when using `--config`).
+
+```toml
+[accounts.example]
+account_id = "1000000005"
+payment_token_file = "tokens/example-payments.token"
+```
+
+The account ID must match the named archive profile exactly. Relative token
+paths resolve beside the configuration file. An explicit CLI path takes
+precedence. Dry runs skip payment settings and credentials.
 Keep it outside Git. There is no fallback to the sync token or `FIO_TOKEN`.
 The bank still requires a separate signature under **Přehledy → Příkazy
 k podpisu**. Review the recipient, account and due date before signing.

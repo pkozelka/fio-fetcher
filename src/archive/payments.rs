@@ -54,8 +54,8 @@ struct Common {
     /// Write a new owner-only XML file during preview.
     #[arg(long, requires = "dry")]
     export_xml: Option<PathBuf>,
-    /// Separate payment token file. Required for submission.
-    #[arg(long, required_unless_present = "dry", requires = "profile")]
+    /// Override the dedicated token file from payments.toml.
+    #[arg(long, requires = "profile")]
     payment_token_file: Option<PathBuf>,
     /// Optional guard against changes since a previous preview.
     #[arg(long, conflicts_with = "dry")]
@@ -347,7 +347,38 @@ impl PaymentJson {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaymentSettings {
+    accounts: BTreeMap<String, Credentials>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Credentials {
+    account_id: String,
+    payment_token_file: PathBuf,
+}
 impl Common {
+    fn credential(&self, from: &str) -> Result<PathBuf> {
+        let (name, path) = self.location.payment_settings()?;
+        if let Some(file) = &self.payment_token_file {
+            return Ok(file.clone());
+        }
+        let raw = read_private(&path, 65536)
+            .context("Missing or unsafe payments.toml; provide --payment-token-file")?;
+        let settings: PaymentSettings = toml::from_str(std::str::from_utf8(&raw)?)
+            .map_err(|_| anyhow::anyhow!("Invalid payments.toml"))?;
+        let entry = settings
+            .accounts
+            .get(name)
+            .context("No payment token configured for profile")?;
+        ensure!(entry.account_id == from, "Payment profile account mismatch");
+        Ok(path
+            .parent()
+            .context("Invalid payment configuration path")?
+            .join(&entry.payment_token_file))
+    }
+
     fn run(
         self,
         source: Option<(Vec<u8>, Value)>,
@@ -394,9 +425,7 @@ impl Common {
             return submit::submit(
                 &resolved.local,
                 resolved.token_file.as_deref(),
-                self.payment_token_file
-                    .as_deref()
-                    .context("Missing payment credential")?,
+                &self.credential(from)?,
                 &batch,
                 today,
                 &mut summary,

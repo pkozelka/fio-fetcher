@@ -15,12 +15,21 @@ CLI to fetch Czech FIO banka transactions via their REST API and store them loca
 
 ## Prepare a single payment for approval
 
-Run `fio-fetcher payment --profile example` with an existing named account.
-Enter the recipient as `prefix-number/bank` or `number/bank`, the CZK amount
-(decimal comma or point), due date (Enter for today in Prague), optional
-variable symbol and message. A terminal shows a review before the command
-exits. **The default is offline.** No credential is read and no payment is
-submitted. Use `--export-xml NEW_FILE` for a private copy.
+Pass all fields in one invocation. The command never reads stdin or
+requires a terminal. The default is an offline JSON preview.
+
+```sh
+fio-fetcher payment --profile example --to 107-1000000013/0800 \
+  --amount 250.50 --date 2099-12-01 --vs 00012 --message "Test"
+```
+
+For a single payment supply `--to` and `--amount` (decimal comma or point).
+The optional `--date` defaults to today in Prague. Scripts can set it explicitly
+for reproducible retries. Other optional flags are `--vs`, `--ks`, `--ss`,
+`--message` and `--comment`. Missing or invalid fields return a nonzero exit
+code. Use `--export-xml NEW_FILE` for a private copy. Arguments may be visible
+in process listings, shell history or job logs. Use private JSON for sensitive
+fields and disable shell tracing.
 
 Only standard domestic CZK transfers are supported. Verify the source is
 a CZK account and check the recipient and due date yourself. Account checks
@@ -33,11 +42,13 @@ source account. Keep the token in an owner-only file outside the repository.
 The command never falls back to the profile's read token or `FIO_TOKEN`.
 
 ```sh
-fio-fetcher payment --profile example --submit --payment-token-file "$PAYMENT_TOKEN_FILE"
+fio-fetcher payment --profile example --to "$RECIPIENT" --amount "$AMOUNT" \
+  --date "$DUE_DATE" --vs "$VS" --submit --payment-token-file "$PAYMENT_TOKEN_FILE"
 ```
 
-This **live** form asks for one payment, shows its details, then requires
-typing `SUBMIT` in a terminal. Cancel at that prompt to exit before upload.
+**This sends the order immediately for signature without a prompt.**
+For single-payment flags, optionally pin the preview with
+`--confirm-sha256 "$REVIEWED_XML_SHA256"`. A mismatch prevents upload.
 Accepted orders still require the account holder's signature in Fio.
 Check **Přehledy → Příkazy k podpisu** before signing. An accepted import
 is not evidence of payment. See [Fio API section 6](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=40).

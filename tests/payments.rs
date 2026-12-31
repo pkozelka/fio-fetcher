@@ -2,7 +2,6 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
     os::unix::fs::PermissionsExt,
     process::{Command, Stdio},
 };
@@ -44,21 +43,29 @@ fn input(h: &TempDir, orders: Value) {
     );
 }
 #[test]
-fn interactive_single_defaults_to_preview() {
+fn noninteractive_single_defaults_to_preview() {
     let h = fixture();
-    let mut p = cmd(&h)
-        .args(["--export-xml", "review.xml"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let out = cmd(&h)
+        .args([
+            "--to",
+            "107-1000000013/0800",
+            "--amount",
+            "10,5",
+            "--vs",
+            "00012",
+            "--message",
+            "Test",
+            "--export-xml",
+            "review.xml",
+        ])
+        .stdin(Stdio::null())
+        .output()
         .unwrap();
-    p.stdin
-        .take()
-        .unwrap()
-        .write_all("107-1000000013/0800\n10,5\n\n00012\nTest\n".as_bytes())
-        .unwrap();
-    let out = p.wait_with_output().unwrap();
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         out.status.success(),
         "{}",
@@ -141,7 +148,7 @@ fn submission_requires_explicit_review_and_separate_credential() {
     c.args(["--submit", "--payment-token-file", "missing"]);
     let out = c.output().unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("terminal"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--to"));
     c.args(["--input", "in.json"]);
     let out = c.output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("SHA-256"));
@@ -183,4 +190,47 @@ fn validate_source_file_and_canonical_duplicate() {
     fs::rename(&path, h.path().join("actual")).unwrap();
     std::os::unix::fs::symlink("actual", path).unwrap();
     assert!(!c.output().unwrap().status.success());
+}
+
+#[test]
+fn single_flags_match_json_and_submit_without_terminal() {
+    let h = fixture();
+    input(&h, order());
+    let flags = [
+        "--to",
+        "107-1000000013/0800",
+        "--amount",
+        "0.10",
+        "--date",
+        "2099-12-01",
+        "--vs",
+        "00012",
+        "--message",
+        "Žluťoučký <&>",
+    ];
+    let preview = |args: &[&str]| -> Value {
+        let r = cmd(&h).args(args).output().unwrap();
+        assert!(r.status.success());
+        serde_json::from_slice(&r.stdout).unwrap()
+    };
+    assert_eq!(
+        preview(&flags)["xml_sha256"],
+        preview(&["--input", "in.json"])["xml_sha256"]
+    );
+    for args in [
+        vec![],
+        vec!["--amount", "10"],
+        vec!["--to", "1000000013/0800"],
+        vec!["--input", "in.json", "--vs", "1"],
+    ] {
+        assert_eq!(cmd(&h).args(args).output().unwrap().status.code(), Some(2));
+    }
+    private(&h, "dummy", b"invalid");
+    let r = cmd(&h)
+        .args(flags)
+        .args(["--submit", "--payment-token-file", "dummy"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&r.stderr).contains("Invalid payment credential"));
 }

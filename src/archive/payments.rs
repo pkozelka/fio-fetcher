@@ -3,15 +3,34 @@ mod submit;
 use super::*;
 use serde::Deserialize;
 use std::collections::BTreeSet;
-use std::io::IsTerminal;
 
 #[derive(clap::Args)]
 pub struct Payments {
     #[command(flatten)]
     location: Location,
-    /// Private JSON for automation or batches. Omit for a single payment prompt.
+    /// Private JSON instead of single-payment flags.
     #[arg(long)]
     input: Option<PathBuf>,
+    /// Recipient account including bank code, e.g. prefix-number/bank.
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    to: Option<String>,
+    /// CZK amount in decimal notation.
+    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
+    amount: Option<String>,
+    /// Due date YYYY-MM-DD (default today in Prague).
+    #[arg(long, conflicts_with = "input")]
+    date: Option<String>,
+    #[arg(long, conflicts_with = "input")]
+    vs: Option<String>,
+    #[arg(long, conflicts_with = "input")]
+    ks: Option<String>,
+    #[arg(long, conflicts_with = "input")]
+    ss: Option<String>,
+    #[arg(long, conflicts_with = "input")]
+    message: Option<String>,
+    #[arg(long, conflicts_with = "input")]
+    comment: Option<String>,
+
     /// Write a new private XML file for local review. Never overwrites.
     #[arg(long)]
     export_xml: Option<PathBuf>,
@@ -22,7 +41,7 @@ pub struct Payments {
     #[arg(long, requires = "submit")]
     payment_token_file: Option<PathBuf>,
     /// Required with --submit --input. Exact XML SHA-256 from the preview.
-    #[arg(long,requires_all=["submit","input"])]
+    #[arg(long, requires = "submit")]
     confirm_sha256: Option<String>,
 }
 
@@ -186,7 +205,7 @@ fn prepare(input: Input, account: &str, today: Date) -> Result<Batch> {
         xml: String::from(r#"<?xml version="1.0" encoding="UTF-8"?><Import><Orders>"#),
         ids: BTreeSet::new(),
         total: 0,
-        source: serde_json::json!({"kind":"interactive"}),
+        source: serde_json::json!({"kind":"cli"}),
     };
     for (i, order) in orders.into_iter().enumerate() {
         let (body, amount) = order
@@ -227,54 +246,8 @@ fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-fn prompt(label: &str) -> Result<String> {
-    eprint!("{label}: ");
-    std::io::stderr().flush()?;
-    let mut line = String::new();
-    ensure!(
-        std::io::stdin().read_line(&mut line)? > 0,
-        "Payment input cancelled"
-    );
-    Ok(line.trim().to_owned())
-}
-fn optional(label: &str) -> Result<Option<String>> {
-    let value = prompt(label)?;
-    Ok((!value.is_empty()).then_some(value))
-}
-
-fn single(from: &str, today: Date) -> Result<Input> {
-    account_part(from, 10)?;
-    if std::io::stderr().is_terminal() {
-        eprintln!("Domestic CZK payment from {from}/2010");
-    }
-    let recipient = prompt("Recipient account (prefix-number/bank or number/bank)")?;
-    let (to, bank) = recipient.split_once('/').context("Expected account/bank")?;
-    let order = Order {
-        account_to: to.to_owned(),
-        bank_code: bank.to_owned(),
-        currency: "CZK".into(),
-        amount: prompt("Amount in CZK")?.replace(',', "."),
-        date: optional(&format!("Due date YYYY-MM-DD [{today}]"))?
-            .unwrap_or_else(|| today.to_string()),
-        vs: optional("VS [optional]")?,
-        message: optional("Message for recipient [optional]")?,
-        ks: None,
-        ss: None,
-        comment: None,
-    };
-    Ok(Input {
-        account_from: from.to_owned(),
-        orders: Orders::One(Box::new(order)),
-    })
-}
-
 impl Payments {
     pub fn run(self) -> Result<()> {
-        let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-        ensure!(
-            !self.submit || self.input.is_some() || terminal,
-            "Interactive submission requires a terminal"
-        );
         let resolved = self.location.resolve()?;
         let from = &resolved.local.account;
         let today = bank::today()?;
@@ -287,7 +260,27 @@ impl Payments {
             serde_json::from_slice(&raw)
                 .map_err(|_| anyhow::anyhow!("Invalid payment JSON or unknown fields"))?
         } else {
-            single(from, today)?
+            let (to, bank) = self
+                .to
+                .as_deref()
+                .context("Missing --to")?
+                .split_once('/')
+                .context("Expected account/bank")?;
+            Input {
+                account_from: from.clone(),
+                orders: Orders::One(Box::new(Order {
+                    account_to: to.to_owned(),
+                    bank_code: bank.to_owned(),
+                    currency: "CZK".into(),
+                    amount: self.amount.context("Missing --amount")?.replace(',', "."),
+                    date: self.date.unwrap_or_else(|| today.to_string()),
+                    vs: self.vs,
+                    ks: self.ks,
+                    ss: self.ss,
+                    message: self.message,
+                    comment: self.comment,
+                })),
+            }
         };
         let mut batch = prepare(input, from, today)?;
         if let Some(path) = &self.input {
@@ -296,24 +289,6 @@ impl Payments {
         }
         let xml = batch.xml.as_bytes();
         let digest = sha(xml);
-        if self.input.is_none() && terminal {
-            let doc = roxmltree::Document::parse(&batch.xml)?;
-            let get = |tag: &str| {
-                doc.descendants()
-                    .find(|n| n.has_tag_name(tag))
-                    .and_then(|n| n.text())
-                    .unwrap_or("-")
-            };
-            eprintln!(
-                "Review: {} CZK to {}/{} on {} | VS {} | {}",
-                get("amount"),
-                get("accountTo"),
-                get("bankCode"),
-                get("date"),
-                get("vs"),
-                get("messageForRecipient")
-            );
-        }
         if let Some(path) = &self.export_xml {
             let mut f = OpenOptions::new()
                 .write(true)
@@ -330,16 +305,10 @@ impl Payments {
         summary["xml_md5"] = format!("{:x}", md5::compute(xml)).into();
         summary["xml_bytes"] = xml.len().into();
         if self.submit {
-            if self.input.is_some() {
+            if self.input.is_some() || self.confirm_sha256.is_some() {
                 ensure!(
                     self.confirm_sha256.as_deref() == Some(&digest),
                     "Review the batch and confirm the exact XML SHA-256"
-                );
-            } else {
-                ensure!(
-                    prompt("Type SUBMIT to send for signature in Fio, anything else cancels")?
-                        == "SUBMIT",
-                    "Cancelled; nothing uploaded"
                 );
             }
             return submit::submit(

@@ -13,6 +13,71 @@ CLI to fetch Czech FIO banka transactions via their REST API and store them loca
 - Multi-account support via config file (`list-accounts` subcommand)
 - **Google Sheets storage** (feature-gated) — stores transactions in a Google Sheets spreadsheet with year tabs
 
+## Prepare a single payment for approval
+
+Run `fio-fetcher payment --profile example` with an existing named account.
+Enter the recipient as `prefix-number/bank` or `number/bank`, the CZK amount
+(decimal comma or point), due date (Enter for today in Prague), optional
+variable symbol and message. A terminal shows a review before the command
+exits. **The default is offline.** No credential is read and no payment is
+submitted. Use `--export-xml NEW_FILE` for a private copy.
+
+Only standard domestic CZK transfers are supported. Verify the source is
+a CZK account and check the recipient and due date yourself. Account checks
+cannot verify the payee's identity. No cron command submits payments.
+
+### Send for signature
+
+Use a separate Fio token with payment import permission for the chosen
+source account. Keep the token in an owner-only file outside the repository.
+The command never falls back to the profile's read token or `FIO_TOKEN`.
+
+```sh
+fio-fetcher payment --profile example --submit --payment-token-file "$PAYMENT_TOKEN_FILE"
+```
+
+This **live** form asks for one payment, shows its details, then requires
+typing `SUBMIT` in a terminal. Cancel at that prompt to exit before upload.
+Accepted orders still require the account holder's signature in Fio.
+Check **Přehledy → Příkazy k podpisu** before signing. An accepted import
+is not evidence of payment. See [Fio API section 6](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=40).
+
+### Private JSON input and batches
+
+`--input` accepts a single order object or a nonempty array under `orders`.
+See [synthetic payment batch](examples/payment-batch.json). Use quoted amounts
+and symbols. Set `account_from` to match the selected profile. Each order
+requires a recipient account, four-digit bank code, currency, amount and
+explicit date. Optional fields are `ks`, `vs`, `ss`, `message` and `comment`.
+Keep files private (mode 600). Review the exported XML locally.
+
+```sh
+fio-fetcher payment --profile example --input orders.json --export-xml review.xml
+```
+
+The preview includes the total and the SHA-256 of the exact XML. To submit
+the reviewed file, replace `--export-xml review.xml` with
+`--submit --payment-token-file "$PAYMENT_TOKEN_FILE" --confirm-sha256 "$REVIEWED_XML_SHA256"`.
+The command regenerates the XML and checks the digest before sending.
+Do not automate confirmation from an unreviewed preview.
+
+### Results and duplicate protection
+
+- `awaiting_signature` and `awaiting_signature_with_warning` both mean
+  accepted. Review warnings in Fio. Never resend an accepted import.
+- `rejected` means the bank explicitly refused the batch. Correct the
+  input and preview again. Wait at least 31 seconds between submissions.
+- A timeout, interruption or unclear reply leaves an unconfirmed reservation.
+  Check the bank before taking further action. No automatic retry is made.
+
+Use one private data directory per source account. Back up the separate
+`ACCOUNT.payments.sqlite` journal there. It stores request fingerprints,
+source provenance, times, states and returned instruction IDs. Exact orders
+are reserved before sending, including across reordered or overlapping
+batches. This protection is local to that journal. Modified orders and
+submissions through other tools are outside its scope. There is no automatic
+release after a cancellation in online banking or an ambiguous result.
+
 ## Reliable local history sync
 
 Use a **read-only** token in a private file, never pass it as a CLI value or put

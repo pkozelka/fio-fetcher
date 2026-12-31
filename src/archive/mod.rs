@@ -3,7 +3,9 @@ mod bank;
 mod config;
 mod diagnostics;
 mod import;
+mod payments;
 mod pdf;
+pub use payments::Payments;
 mod statements;
 mod sync;
 

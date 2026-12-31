@@ -1,0 +1,131 @@
+//! Synthetic, offline payment CLI checks. Never use a real profile or credential.
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    process::{Command, Stdio},
+};
+use tempfile::TempDir;
+
+fn fixture() -> TempDir {
+    let h = tempfile::tempdir().unwrap();
+    fs::set_permissions(h.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    private(
+        &h,
+        "archive.toml",
+        b"[accounts.demo]\naccount_id='1000000005'\ndata_dir='.'\ntoken_file='missing'\n",
+    );
+    h
+}
+fn private(h: &TempDir, name: &str, data: &[u8]) {
+    let f = h.path().join(name);
+    fs::write(&f, data).unwrap();
+    fs::set_permissions(f, fs::Permissions::from_mode(0o600)).unwrap();
+}
+fn cmd(h: &TempDir) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_fio-fetcher"));
+    c.current_dir(h.path())
+        .env_clear()
+        .env("HOME", h.path())
+        .args(["payment", "--profile", "demo", "--config", "archive.toml"]);
+    c
+}
+fn order() -> Value {
+    json!({"account_to":"107-1000000013","bank_code":"0800","amount":"0.10","date":"2099-12-01","currency":"CZK","vs":"00012","message":"Žluťoučký <&>"})
+}
+fn input(h: &TempDir, orders: Value) {
+    private(
+        h,
+        "in.json",
+        json!({"account_from":"1000000005","orders":orders})
+            .to_string()
+            .as_bytes(),
+    );
+}
+#[test]
+fn interactive_single_defaults_to_preview() {
+    let h = fixture();
+    let mut p = cmd(&h)
+        .args(["--export-xml", "review.xml"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    p.stdin
+        .take()
+        .unwrap()
+        .write_all("107-1000000013/0800\n10,5\n\n00012\nTest\n".as_bytes())
+        .unwrap();
+    let out = p.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["status"], "preview");
+    assert_eq!(summary["total_czk"], "10.50");
+    let xml = fs::read_to_string(h.path().join("review.xml")).unwrap();
+    assert!(xml.contains("<vs>00012</vs>") && xml.contains("<paymentType>431001</paymentType>"));
+    assert_eq!(fs::read_dir(h.path()).unwrap().count(), 2);
+}
+#[test]
+fn private_batch_is_exact_and_never_overwrites() {
+    let h = fixture();
+    let a = order();
+    let mut b = a.clone();
+    b["amount"] = json!("0.20");
+    input(&h, json!([a, b]));
+    let mut c = cmd(&h);
+    c.args(["--input", "in.json", "--export-xml", "review.xml"]);
+    let r = c.output().unwrap();
+    assert!(r.status.success());
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["count"], 2);
+    assert_eq!(v["total_czk"], "0.30");
+    let path = h.path().join("review.xml");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("Žluťoučký &lt;&amp;&gt;"));
+    assert_eq!(text.matches("<DomesticTransaction>").count(), 2);
+    assert!(!c.output().unwrap().status.success());
+    assert_eq!(fs::read_to_string(path).unwrap(), text);
+}
+#[test]
+fn refuse_bad_orders_without_echoing_input() {
+    let h = fixture();
+    let mut bad = vec![json!([]), json!([order(), order()])];
+    for (key, value) in [
+        ("amount", "0"),
+        ("amount", "-1"),
+        ("amount", "1.234"),
+        ("amount", "NaN"),
+        ("amount", "1e3"),
+        ("account_to", "1000000014"),
+        ("currency", "EUR"),
+        ("bank_code", "100"),
+        ("ks", "12345"),
+        ("ss", "abc"),
+        ("vs", "12345678901"),
+        ("date", "2000-01-01"),
+        ("date", "2099-02-29"),
+        ("message", "a\nb"),
+        ("paymentType", "431022"),
+    ] {
+        let mut o = order();
+        o[key] = json!(value);
+        bad.push(o);
+    }
+    for v in bad {
+        input(&h, v);
+        let r = cmd(&h).args(["--input", "in.json"]).output().unwrap();
+        assert!(!r.status.success());
+        assert!(r.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&r.stderr).contains("1000000013"));
+    }
+}

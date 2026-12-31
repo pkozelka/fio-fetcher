@@ -7,41 +7,52 @@ use std::collections::BTreeSet;
 #[derive(clap::Args)]
 pub struct Payments {
     #[command(flatten)]
-    location: Location,
-    /// Private JSON instead of single-payment flags.
-    #[arg(long)]
-    input: Option<PathBuf>,
+    common: Common,
     /// Recipient account including bank code, e.g. prefix-number/bank.
-    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
-    to: Option<String>,
-    /// CZK amount in decimal notation.
-    #[arg(long, required_unless_present = "input", conflicts_with = "input")]
-    amount: Option<String>,
-    /// Due date YYYY-MM-DD (default today in Prague).
-    #[arg(long, conflicts_with = "input")]
-    date: Option<String>,
-    #[arg(long, conflicts_with = "input")]
-    vs: Option<String>,
-    #[arg(long, conflicts_with = "input")]
-    ks: Option<String>,
-    #[arg(long, conflicts_with = "input")]
-    ss: Option<String>,
-    #[arg(long, conflicts_with = "input")]
-    message: Option<String>,
-    #[arg(long, conflicts_with = "input")]
-    comment: Option<String>,
-
-    /// Write a new private XML file for local review. Never overwrites.
     #[arg(long)]
+    to: String,
+    /// CZK amount in decimal notation.
+    #[arg(long)]
+    amount: String,
+    /// Due date YYYY-MM-DD (default today in Prague).
+    #[arg(long)]
+    date: Option<String>,
+    #[arg(long)]
+    vs: Option<String>,
+    #[arg(long)]
+    ks: Option<String>,
+    #[arg(long)]
+    ss: Option<String>,
+    #[arg(long)]
+    message: Option<String>,
+    #[arg(long)]
+    comment: Option<String>,
+}
+
+#[derive(clap::Args)]
+pub struct PaymentJson {
+    #[command(flatten)]
+    common: Common,
+    /// Private JSON file, or "-" for stdin (default).
+    #[arg(long, default_value = "-")]
+    input: PathBuf,
+}
+
+#[derive(clap::Args)]
+struct Common {
+    #[command(flatten)]
+    location: Location,
+    /// Preview only. Without this flag the command submits for signature in Fio.
+    #[arg(long)]
+    dry: bool,
+    /// Write a new owner-only XML file during preview.
+    #[arg(long, requires = "dry")]
     export_xml: Option<PathBuf>,
-    /// Upload for separate signature in Fio. Never authorizes a transfer.
-    #[arg(long, requires_all=["payment_token_file","profile"], conflicts_with="export_xml")]
-    submit: bool,
-    /// Dedicated owner-only payment credential. Never defaults to a sync token.
-    #[arg(long, requires = "submit")]
+    /// Separate payment token file. Required for submission.
+    #[arg(long, required_unless_present = "dry", requires = "profile")]
     payment_token_file: Option<PathBuf>,
-    /// Required with --submit --input. Exact XML SHA-256 from the preview.
-    #[arg(long, requires = "submit")]
+    /// Optional guard against changes since a previous preview.
+    #[arg(long, conflicts_with = "dry")]
     confirm_sha256: Option<String>,
 }
 
@@ -248,31 +259,15 @@ fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>> {
 
 impl Payments {
     pub fn run(self) -> Result<()> {
-        let resolved = self.location.resolve()?;
-        let from = &resolved.local.account;
-        let today = bank::today()?;
-        let mut summary = serde_json::json!({"status":"preview","currency":"CZK"});
-        let input = if let Some(path) = &self.input {
-            let raw = read_private(path, 2_000_000)?;
-            summary["input_sha256"] = sha(&raw).into();
-            summary["input_md5"] = format!("{:x}", md5::compute(&raw)).into();
-            summary["input_bytes"] = raw.len().into();
-            serde_json::from_slice(&raw)
-                .map_err(|_| anyhow::anyhow!("Invalid payment JSON or unknown fields"))?
-        } else {
-            let (to, bank) = self
-                .to
-                .as_deref()
-                .context("Missing --to")?
-                .split_once('/')
-                .context("Expected account/bank")?;
-            Input {
-                account_from: from.clone(),
+        let (to, bank) = self.to.split_once('/').context("Expected account/bank")?;
+        self.common.run(None, |from, today| {
+            Ok(Input {
+                account_from: from.to_owned(),
                 orders: Orders::One(Box::new(Order {
                     account_to: to.to_owned(),
                     bank_code: bank.to_owned(),
                     currency: "CZK".into(),
-                    amount: self.amount.context("Missing --amount")?.replace(',', "."),
+                    amount: self.amount.replace(',', "."),
                     date: self.date.unwrap_or_else(|| today.to_string()),
                     vs: self.vs,
                     ks: self.ks,
@@ -280,12 +275,54 @@ impl Payments {
                     message: self.message,
                     comment: self.comment,
                 })),
-            }
+            })
+        })
+    }
+}
+
+impl PaymentJson {
+    pub fn run(self) -> Result<()> {
+        use std::io::IsTerminal;
+        let (raw, source) = if self.input == Path::new("-") {
+            ensure!(
+                !std::io::stdin().is_terminal(),
+                "Pipe JSON to stdin or specify --input FILE"
+            );
+            (
+                bank::read_limited(std::io::stdin().lock(), 2_000_000)?,
+                serde_json::json!({"kind":"stdin"}),
+            )
+        } else {
+            (
+                read_private(&self.input, 2_000_000)?,
+                serde_json::json!({"kind":"json","path":std::path::absolute(self.input)?}),
+            )
         };
-        let mut batch = prepare(input, from, today)?;
-        if let Some(path) = &self.input {
-            batch.source = serde_json::json!({"kind":"json","path":std::path::absolute(path)?,
-                "sha256":summary["input_sha256"],"md5":summary["input_md5"],"bytes":summary["input_bytes"]});
+        let input: Input = serde_json::from_slice(&raw)
+            .map_err(|_| anyhow::anyhow!("Invalid payment JSON or unknown fields"))?;
+        self.common.run(Some((raw, source)), |_, _| Ok(input))
+    }
+}
+
+impl Common {
+    fn run(
+        self,
+        source: Option<(Vec<u8>, Value)>,
+        make: impl FnOnce(&str, Date) -> Result<Input>,
+    ) -> Result<()> {
+        let resolved = self.location.resolve()?;
+        let from = &resolved.local.account;
+        let today = bank::today()?;
+        let mut summary = serde_json::json!({"status":"preview","currency":"CZK"});
+        let mut batch = prepare(make(from, today)?, from, today)?;
+        if let Some((raw, mut metadata)) = source {
+            metadata["sha256"] = sha(&raw).into();
+            metadata["md5"] = format!("{:x}", md5::compute(&raw)).into();
+            metadata["bytes"] = raw.len().into();
+            for key in ["sha256", "md5", "bytes"] {
+                summary[format!("input_{key}")] = metadata[key].clone();
+            }
+            batch.source = metadata;
         }
         let xml = batch.xml.as_bytes();
         let digest = sha(xml);
@@ -304,8 +341,8 @@ impl Payments {
         summary["xml_sha256"] = digest.clone().into();
         summary["xml_md5"] = format!("{:x}", md5::compute(xml)).into();
         summary["xml_bytes"] = xml.len().into();
-        if self.submit {
-            if self.input.is_some() || self.confirm_sha256.is_some() {
+        if !self.dry {
+            if self.confirm_sha256.is_some() {
                 ensure!(
                     self.confirm_sha256.as_deref() == Some(&digest),
                     "Review the batch and confirm the exact XML SHA-256"

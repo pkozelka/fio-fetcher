@@ -23,11 +23,17 @@ fn private(h: &TempDir, name: &str, data: &[u8]) {
     fs::set_permissions(f, fs::Permissions::from_mode(0o600)).unwrap();
 }
 fn cmd(h: &TempDir) -> Command {
+    command(h, "payment")
+}
+fn json_cmd(h: &TempDir) -> Command {
+    command(h, "payment-json")
+}
+fn command(h: &TempDir, name: &str) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_fio-fetcher"));
     c.current_dir(h.path())
         .env_clear()
         .env("HOME", h.path())
-        .args(["payment", "--profile", "demo", "--config", "archive.toml"]);
+        .args([name, "--profile", "demo", "--config", "archive.toml"]);
     c
 }
 fn order() -> Value {
@@ -43,9 +49,10 @@ fn input(h: &TempDir, orders: Value) {
     );
 }
 #[test]
-fn noninteractive_single_defaults_to_preview() {
+fn noninteractive_single_dry_preview() {
     let h = fixture();
     let out = cmd(&h)
+        .arg("--dry")
         .args([
             "--to",
             "107-1000000013/0800",
@@ -85,8 +92,8 @@ fn private_batch_is_exact_and_never_overwrites() {
     let mut b = a.clone();
     b["amount"] = json!("0.20");
     input(&h, json!([a, b]));
-    let mut c = cmd(&h);
-    c.args(["--input", "in.json", "--export-xml", "review.xml"]);
+    let mut c = json_cmd(&h);
+    c.args(["--dry", "--input", "in.json", "--export-xml", "review.xml"]);
     let r = c.output().unwrap();
     assert!(r.status.success());
     let v: Value = serde_json::from_slice(&r.stdout).unwrap();
@@ -130,7 +137,10 @@ fn refuse_bad_orders_without_echoing_input() {
     }
     for v in bad {
         input(&h, v);
-        let r = cmd(&h).args(["--input", "in.json"]).output().unwrap();
+        let r = json_cmd(&h)
+            .args(["--dry", "--input", "in.json"])
+            .output()
+            .unwrap();
         assert!(!r.status.success());
         assert!(r.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&r.stderr).contains("1000000013"));
@@ -138,20 +148,17 @@ fn refuse_bad_orders_without_echoing_input() {
 }
 
 #[test]
-fn submission_requires_explicit_review_and_separate_credential() {
+fn submission_checks_optional_digest_and_separate_credential() {
     let h = fixture();
     input(&h, order());
-    let preview = cmd(&h).args(["--input", "in.json"]).output().unwrap();
+    let preview = json_cmd(&h)
+        .args(["--dry", "--input", "in.json"])
+        .output()
+        .unwrap();
     let v: Value = serde_json::from_slice(&preview.stdout).unwrap();
     let hash = v["xml_sha256"].as_str().unwrap();
-    let mut c = cmd(&h);
-    c.args(["--submit", "--payment-token-file", "missing"]);
-    let out = c.output().unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--to"));
-    c.args(["--input", "in.json"]);
-    let out = c.output().unwrap();
-    assert!(String::from_utf8_lossy(&out.stderr).contains("SHA-256"));
+    let mut c = json_cmd(&h);
+    c.args(["--payment-token-file", "missing", "--input", "in.json"]);
     let mut other = order();
     other["amount"] = json!("0.11");
     input(&h, other);
@@ -168,8 +175,8 @@ fn submission_requires_explicit_review_and_separate_credential() {
 #[test]
 fn validate_source_file_and_canonical_duplicate() {
     let h = fixture();
-    let mut c = cmd(&h);
-    c.args(["--input", "in.json"]);
+    let mut c = json_cmd(&h);
+    c.args(["--dry", "--input", "in.json"]);
     input(&h, order());
     let path = h.path().join("in.json");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
@@ -209,7 +216,15 @@ fn single_flags_match_json_and_submit_without_terminal() {
         "Žluťoučký <&>",
     ];
     let preview = |args: &[&str]| -> Value {
-        let r = cmd(&h).args(args).output().unwrap();
+        let r = (if args[0] == "--input" {
+            json_cmd(&h)
+        } else {
+            cmd(&h)
+        })
+        .arg("--dry")
+        .args(args)
+        .output()
+        .unwrap();
         assert!(r.status.success());
         serde_json::from_slice(&r.stdout).unwrap()
     };
@@ -228,9 +243,49 @@ fn single_flags_match_json_and_submit_without_terminal() {
     private(&h, "dummy", b"invalid");
     let r = cmd(&h)
         .args(flags)
-        .args(["--submit", "--payment-token-file", "dummy"])
+        .args(["--payment-token-file", "dummy"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&r.stderr).contains("Invalid payment credential"));
+}
+
+#[test]
+fn json_stdin_is_noninteractive_and_dry_is_explicit() {
+    use std::io::Write;
+    let h = fixture();
+    let invoke = |args: &[&str], raw: &[u8]| {
+        let mut p = json_cmd(&h)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        p.stdin.take().unwrap().write_all(raw).unwrap();
+        p.wait_with_output().unwrap()
+    };
+    let raw = include_bytes!("../examples/payment-batch.json");
+    let r = invoke(&["--dry"], raw);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let v: Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["count"], 2);
+    assert_eq!(v["total_czk"], "292.50");
+    let single = json!({"account_from":"1000000005","orders":order()}).to_string();
+    assert!(
+        invoke(&["--dry", "--input", "-"], single.as_bytes())
+            .status
+            .success()
+    );
+    assert!(!invoke(&["--dry"], b"{}").status.success());
+    private(&h, "dummy", b"invalid");
+    let r = invoke(&["--payment-token-file", "dummy"], raw);
+    assert!(String::from_utf8_lossy(&r.stderr).contains("Invalid payment credential"));
+    assert_eq!(json_cmd(&h).output().unwrap().status.code(), Some(2));
+    assert!(
+        invoke(&["--dry", "--payment-token-file", "dummy"], raw)
+            .status
+            .success()
+    );
+    assert!(!h.path().join("1000000005.payments.sqlite").exists());
 }

@@ -13,64 +13,79 @@ CLI to fetch Czech FIO banka transactions via their REST API and store them loca
 - Multi-account support via config file (`list-accounts` subcommand)
 - **Google Sheets storage** (feature-gated) — stores transactions in a Google Sheets spreadsheet with year tabs
 
-## Prepare a single payment for approval
+## Domestic CZK payments for signature
 
-Pass all fields in one invocation. The command never reads stdin or
-requires a terminal. The default is an offline JSON preview.
+**Both commands upload to Fio by default. Add `--dry` for offline preview.**
+Neither command prompts. An upload requires a named CZK profile and a
+dedicated private `--payment-token-file` with payment import permission.
+Keep it outside Git. There is no fallback to the sync token or `FIO_TOKEN`.
+The bank still requires a separate signature under **Přehledy → Příkazy
+k podpisu**. Review the recipient, account and due date before signing.
+See [Fio API section 6](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=40).
+Scheduled sync never invokes these commands.
+
+### One payment from flags
 
 ```sh
-fio-fetcher payment --profile example --to 107-1000000013/0800 \
+fio-fetcher payment --dry --profile example --to 107-1000000013/0800 \
   --amount 250.50 --date 2099-12-01 --vs 00012 --message "Test"
 ```
 
-For a single payment supply `--to` and `--amount` (decimal comma or point).
-The optional `--date` defaults to today in Prague. Scripts can set it explicitly
-for reproducible retries. Other optional flags are `--vs`, `--ks`, `--ss`,
-`--message` and `--comment`. Missing or invalid fields return a nonzero exit
-code. Use `--export-xml NEW_FILE` for a private copy. Arguments may be visible
-in process listings, shell history or job logs. Use private JSON for sensitive
-fields and disable shell tracing.
+Supply `--to` and `--amount` (decimal comma or point). The optional `--date`
+defaults to today in Prague. Other optional flags are `--vs`, `--ks`, `--ss`,
+`--message` and `--comment`. Arguments can appear in process lists and
+shell history. For sensitive fields prefer JSON and disable shell tracing.
 
-Only standard domestic CZK transfers are supported. Verify the source is
-a CZK account and check the recipient and due date yourself. Account checks
-cannot verify the payee's identity. No cron command submits payments.
+### One payment or a batch from JSON
 
-### Send for signature
+`payment-json` reads one UTF-8 JSON document from stdin until EOF
+(default or `--input -`) or from an owner-only regular file (`--input FILE`,
+mode 600). The input and generated XML are each limited to 2,000,000 bytes.
+An interactive terminal is rejected as input. Use a pipe or redirection.
 
-Use a separate Fio token with payment import permission for the chosen
-source account. Keep the token in an owner-only file outside the repository.
-The command never falls back to the profile's read token or `FIO_TOKEN`.
+```sh
+fio-fetcher payment-json --dry --profile example < examples/payment.json
+fio-fetcher payment-json --dry --profile example --input orders.json --export-xml review.xml
+```
+
+The [single order](examples/payment.json) and [batch](examples/payment-batch.json)
+are synthetic. Use a matching test profile for local validation.
+The root object has two required keys. `account_from` is the source account
+number as a string without /2010 and must match the profile. `orders` is
+one object or a nonempty array of objects. Unknown fields and duplicate
+orders fail the entire request. Use strings for all fields inside an order.
+
+| Field | Required | Format |
+| --- | --- | --- |
+| `account_to` | yes | Czech account number, optional prefix of 1–6 digits and hyphen, then 1–10 digits. Both parts must pass the checksum. |
+| `bank_code` | yes | Four digits, including leading zeros |
+| `currency` | yes | `CZK` |
+| `amount` | yes | Positive decimal with up to 16 integer digits and 0–2 fractional digits, e.g. `"250.50"` |
+| `date` | yes | `YYYY-MM-DD`, today or later in Prague |
+| `vs`, `ss` | no | 1–10 digits each |
+| `ks` | no | 1–4 digits |
+| `message`, `comment` | no | Recipient message and private note, each 1–140 characters, no control characters |
+
+### Script execution
+
+For either command, `--dry` skips credential access and network requests.
+It prints one JSON object with `status: "preview"`, `count`, `total_czk` and
+`xml_sha256`. Optional `--export-xml` creates a new private file only in
+dry mode. Scripts should check the exit code before parsing stdout.
+
+**Live examples** (use only with authorized orders):
 
 ```sh
 fio-fetcher payment --profile example --to "$RECIPIENT" --amount "$AMOUNT" \
-  --date "$DUE_DATE" --vs "$VS" --submit --payment-token-file "$PAYMENT_TOKEN_FILE"
+  --date "$DUE_DATE" --payment-token-file "$PAYMENT_TOKEN_FILE"
+fio-fetcher payment-json --profile example --payment-token-file "$PAYMENT_TOKEN_FILE" \
+  --confirm-sha256 "$REVIEWED_XML_SHA256" < orders.json
 ```
 
-**This sends the order immediately for signature without a prompt.**
-For single-payment flags, optionally pin the preview with
-`--confirm-sha256 "$REVIEWED_XML_SHA256"`. A mismatch prevents upload.
-Accepted orders still require the account holder's signature in Fio.
-Check **Přehledy → Příkazy k podpisu** before signing. An accepted import
-is not evidence of payment. See [Fio API section 6](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=40).
-
-### Private JSON input and batches
-
-`--input` accepts a single order object or a nonempty array under `orders`.
-See [synthetic payment batch](examples/payment-batch.json). Use quoted amounts
-and symbols. Set `account_from` to match the selected profile. Each order
-requires a recipient account, four-digit bank code, currency, amount and
-explicit date. Optional fields are `ks`, `vs`, `ss`, `message` and `comment`.
-Keep files private (mode 600). Review the exported XML locally.
-
-```sh
-fio-fetcher payment --profile example --input orders.json --export-xml review.xml
-```
-
-The preview includes the total and the SHA-256 of the exact XML. To submit
-the reviewed file, replace `--export-xml review.xml` with
-`--submit --payment-token-file "$PAYMENT_TOKEN_FILE" --confirm-sha256 "$REVIEWED_XML_SHA256"`.
-The command regenerates the XML and checks the digest before sending.
-Do not automate confirmation from an unreviewed preview.
+Optional `--confirm-sha256` binds either upload to the exact XML reviewed
+during preview. Mismatches fail before upload. Accepted submissions return
+JSON with `status`, bank `code` and `instruction_ids`. Validation errors,
+rejections and uncertain outcomes exit nonzero. Never retry automatically.
 
 ### Results and duplicate protection
 

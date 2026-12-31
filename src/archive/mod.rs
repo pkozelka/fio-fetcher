@@ -5,7 +5,7 @@ mod diagnostics;
 mod import;
 mod payments;
 mod pdf;
-pub use payments::Payments;
+pub use payments::{PaymentJson, Payments};
 mod statements;
 mod sync;
 

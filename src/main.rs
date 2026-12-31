@@ -30,9 +30,11 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
-    /// Preview domestic CZK orders offline or explicitly submit them for bank approval.
+    /// Submit one CZK payment for signature. Use --dry for preview.
     #[command(name = "payment", visible_alias = "payments")]
     Payments(archive::Payments),
+    /// Submit one CZK order or a batch from JSON for signature. Use --dry for preview.
+    PaymentJson(archive::PaymentJson),
     /// Sync a named profile and then archive statements using daily.toml.
     Daily(daily::Daily),
     /// Archive one confirmed monthly PDF per Prague day.
@@ -254,6 +256,7 @@ fn run() -> Result<()> {
 
     match cli.command {
         Commands::Payments(a) => a.run()?,
+        Commands::PaymentJson(a) => a.run()?,
         Commands::Daily(a) => a.run()?,
         Commands::Statements(a) => a.run()?,
         Commands::Sync(a) => {

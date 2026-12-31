@@ -7,6 +7,7 @@
       "currency": "CZK",
       "amount": "250.50",
       "date": "2099-12-01",
+      "external_id": "INV-42",
       "vs": "00012",
       "message": "Test & review"
     },
@@ -16,6 +17,7 @@
       "currency": "CZK",
       "amount": "42.00",
       "date": "2099-12-02",
+      "external_id": "INV-43",
       "ks": "0558",
       "ss": "0001",
       "comment": "Synthetic example"

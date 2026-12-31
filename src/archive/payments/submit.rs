@@ -6,7 +6,7 @@ use reqwest::{
     redirect::Policy,
     retry,
 };
-use rusqlite::TransactionBehavior;
+use rusqlite::{OptionalExtension, TransactionBehavior};
 use std::time::Duration;
 
 const IMPORT: &str = "https://fioapi.fio.cz/v1/rest/import/";
@@ -18,6 +18,7 @@ struct Reply {
     status: &'static str,
     code: u16,
     ids: Vec<String>,
+    replayed: bool,
 }
 
 fn parse(raw: &[u8]) -> Option<Reply> {
@@ -60,7 +61,12 @@ fn parse(raw: &[u8]) -> Option<Reply> {
         (1 | 11..=14, "error" | "fatal") => "rejected",
         _ => return None,
     };
-    Some(Reply { status, code, ids })
+    Some(Reply {
+        status,
+        code,
+        ids,
+        replayed: false,
+    })
 }
 
 fn request(client: &Client, token: String, xml: &str) -> Result<reqwest::blocking::Request> {
@@ -81,7 +87,12 @@ fn upload(client: Client, token: String, xml: &str) -> Result<Vec<u8>> {
     bank::read_limited(response, 2_000_000)
 }
 
-fn reserve(db: &mut Connection, batch: &Batch, digest: &str, now: i64) -> Result<i64> {
+enum Reservation {
+    New(i64),
+    Existing(Reply),
+}
+
+fn reserve(db: &mut Connection, batch: &Batch, digest: &str, now: i64) -> Result<Reservation> {
     db.execute_batch(
         "PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS requests (
@@ -89,9 +100,64 @@ fn reserve(db: &mut Connection, batch: &Batch, digest: &str, now: i64) -> Result
             status TEXT NOT NULL, code INTEGER, instructions TEXT,
             source TEXT NOT NULL, xml_md5 TEXT NOT NULL, xml_bytes INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS orders (
-            fingerprint TEXT PRIMARY KEY, request INTEGER NOT NULL REFERENCES requests(id));",
+            fingerprint TEXT PRIMARY KEY, request INTEGER NOT NULL REFERENCES requests(id));
+        CREATE TABLE IF NOT EXISTS external_orders (
+            external_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+            request INTEGER NOT NULL REFERENCES requests(id), active INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY(request, external_id));
+        CREATE UNIQUE INDEX IF NOT EXISTS active_external_id ON external_orders(external_id) WHERE active=1;",
     )?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Resolve replays before the rate check. A mixed batch must never be split.
+    let mut previous = BTreeSet::new();
+    let mut matched = 0;
+    for (key, fingerprint) in &batch.external {
+        let row: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT fingerprint,request FROM external_orders WHERE external_id=? AND active=1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((stored, request)) = row {
+            ensure!(
+                stored == *fingerprint,
+                "External ID conflicts with a different payment"
+            );
+            previous.insert(request);
+            matched += 1;
+        }
+    }
+    if let Some(id) = previous.first() {
+        let size: usize =
+            tx.query_row("SELECT count(*) FROM orders WHERE request=?", [id], |r| {
+                r.get(0)
+            })?;
+        ensure!(
+            previous.len() == 1 && matched == batch.ids.len() && size == matched,
+            "Partial overlap with a previous submission; nothing sent"
+        );
+        let (state, code, ids): (String, Option<u16>, Option<String>) = tx.query_row(
+            "SELECT status,code,instructions FROM requests WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let status = match state.as_str() {
+            "awaiting_signature" => "awaiting_signature",
+            "awaiting_signature_with_warning" => "awaiting_signature_with_warning",
+            _ => anyhow::bail!(UNKNOWN),
+        };
+        return Ok(Reservation::Existing(Reply {
+            status,
+            code: code.context(UNKNOWN)?,
+            ids: ids
+                .context(UNKNOWN)?
+                .split_terminator(',')
+                .map(String::from)
+                .collect(),
+            replayed: true,
+        }));
+    }
     let last: Option<i64> = tx.query_row("SELECT max(started) FROM requests", [], |r| r.get(0))?;
     if let Some(t) = last {
         ensure!(
@@ -110,8 +176,14 @@ fn reserve(db: &mut Connection, batch: &Batch, digest: &str, now: i64) -> Result
             "An order is already reserved or submitted. Check Fio before proceeding"
         );
     }
+    for (external_id, fingerprint) in &batch.external {
+        tx.execute(
+            "INSERT INTO external_orders(external_id,fingerprint,request) VALUES(?,?,?)",
+            params![external_id, fingerprint, id],
+        )?;
+    }
     tx.commit()?;
-    Ok(id)
+    Ok(Reservation::New(id))
 }
 
 fn dispatch(
@@ -120,7 +192,10 @@ fn dispatch(
     now: i64,
     send: impl FnOnce(&str) -> Result<Vec<u8>>,
 ) -> Result<Reply> {
-    let id = reserve(db, batch, &sha(batch.xml.as_bytes()), now)?;
+    let id = match reserve(db, batch, &sha(batch.xml.as_bytes()), now)? {
+        Reservation::Existing(reply) => return Ok(reply),
+        Reservation::New(id) => id,
+    };
     let raw = send(&batch.xml).map_err(|_| anyhow::anyhow!(UNKNOWN))?;
     let reply = parse(&raw).context(UNKNOWN)?;
     let mut record = || -> Result<()> {
@@ -130,6 +205,7 @@ fn dispatch(
             params![reply.status, reply.code, reply.ids.join(","), id],
         )?;
         if reply.status == "rejected" {
+            tx.execute("UPDATE external_orders SET active=0 WHERE request=?", [id])?;
             tx.execute("DELETE FROM orders WHERE request=?", [id])?;
         }
         tx.commit()?;
@@ -186,6 +262,7 @@ pub(super) fn submit(
         chrono::Utc::now().timestamp_millis(),
         |xml| upload(client, token.to_owned(), xml),
     )?;
+    summary["replayed"] = reply.replayed.into();
     summary["status"] = reply.status.into();
     summary["code"] = reply.code.into();
     summary["instruction_ids"] = serde_json::json!(reply.ids);
@@ -203,6 +280,7 @@ mod tests {
 
     fn sample(items: &[&str]) -> Batch {
         Batch {
+            external: BTreeMap::new(),
             ids: items.iter().map(|s| sha(s.as_bytes())).collect(),
             xml: items.join(""),
             total: 1,
@@ -279,5 +357,60 @@ mod tests {
         assert_eq!(r.status, "rejected");
         assert!(dispatch(&mut db, &batch, 30999, |_| panic!("too early")).is_err());
         assert!(dispatch(&mut db, &batch, 31000, |_| Ok(response(0, "ok"))).is_ok());
+    }
+
+    #[test]
+    fn external_replay_conflict_and_partial_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let mut db = Connection::open(&path).unwrap();
+        let mut batch = sample(&["one", "two"]);
+        batch.external.insert("A".into(), sha(b"one"));
+        batch.external.insert("B".into(), sha(b"two"));
+        let first = dispatch(&mut db, &batch, 0, |_| Ok(response(2, "warning"))).unwrap();
+        drop(db);
+        let mut db = Connection::open(path).unwrap();
+        let retry = dispatch(&mut db, &batch, 1, |_| panic!("replay sent")).unwrap();
+        assert!(retry.replayed);
+        assert_eq!(retry.ids, first.ids);
+        assert_eq!(retry.status, first.status);
+        let mut overlap = sample(&["one", "three"]);
+        overlap.external.insert("A".into(), sha(b"one"));
+        assert!(dispatch(&mut db, &overlap, 32000, |_| panic!()).is_err());
+        overlap.external.insert("A".into(), sha(b"three"));
+        assert!(
+            dispatch(&mut db, &overlap, 32000, |_| panic!())
+                .unwrap_err()
+                .to_string()
+                .contains("conflicts")
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM requests", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn single_external_id_released_only_after_rejection() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let mut one = sample(&["one"]);
+        one.external.insert("A".into(), sha(b"one"));
+        dispatch(&mut db, &one, 0, |_| Ok(response(1, "error"))).unwrap();
+        assert!(dispatch(&mut db, &one, 31000, |_| anyhow::bail!("timeout")).is_err());
+        assert_eq!(
+            dispatch(&mut db, &one, 62000, |_| panic!())
+                .unwrap_err()
+                .to_string(),
+            UNKNOWN
+        );
+        let mut other = Connection::open_in_memory().unwrap();
+        dispatch(&mut other, &one, 0, |_| Ok(response(0, "ok"))).unwrap();
+        assert!(
+            dispatch(&mut other, &one, 1, |_| panic!())
+                .unwrap()
+                .replayed
+        );
     }
 }

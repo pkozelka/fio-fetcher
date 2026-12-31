@@ -2,7 +2,7 @@
 mod submit;
 use super::*;
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(clap::Args)]
 pub struct Payments {
@@ -27,6 +27,9 @@ pub struct Payments {
     /// Message for the recipient (up to 140 characters).
     #[arg(long)]
     message: Option<String>,
+    /// Per-account idempotency key, also prefixed to the sender comment.
+    #[arg(long)]
+    external_id: Option<String>,
     /// Sender’s own note (up to 140 characters).
     #[arg(long)]
     comment: Option<String>,
@@ -91,12 +94,14 @@ struct Order {
     vs: Option<String>,
     ss: Option<String>,
     message: Option<String>,
+    external_id: Option<String>,
     comment: Option<String>,
 }
 
 struct Batch {
     xml: String,
     ids: BTreeSet<String>,
+    external: BTreeMap<String, String>,
     total: u128,
     source: Value,
 }
@@ -158,6 +163,23 @@ fn field(xml: &mut String, name: &str, value: &str) {
     xml.push_str(&format!("<{name}>{text}</{name}>"));
 }
 
+fn sender_comment(id: Option<&str>, comment: Option<String>) -> Result<Option<String>> {
+    let Some(id) = id else { return Ok(comment) };
+    ensure!(
+        !id.is_empty() && id.trim() == id && id.chars().count() <= 140,
+        "Invalid external ID"
+    );
+    let Some(note) = comment.filter(|c| !c.trim().is_empty()) else {
+        return Ok(Some(id.to_owned()));
+    };
+    let prefix = format!("{id} :: ");
+    ensure!(
+        prefix.chars().count() < 140,
+        "External ID leaves no space for a comment"
+    );
+    Ok(Some(prefix.chars().chain(note.chars()).take(140).collect()))
+}
+
 impl Order {
     fn render(self, from: &str, today: Date) -> Result<(String, u64)> {
         let to = recipient(&self.account_to)?;
@@ -190,7 +212,10 @@ impl Order {
         field(&mut xml, "date", &self.date);
         for (name, value) in [
             ("messageForRecipient", self.message),
-            ("comment", self.comment),
+            (
+                "comment",
+                sender_comment(self.external_id.as_deref(), self.comment)?,
+            ),
         ] {
             if let Some(v) = value {
                 ensure!(
@@ -226,17 +251,23 @@ fn prepare(input: Input, account: &str, today: Date) -> Result<Batch> {
     let mut batch = Batch {
         xml: String::from(r#"<?xml version="1.0" encoding="UTF-8"?><Import><Orders>"#),
         ids: BTreeSet::new(),
+        external: BTreeMap::new(),
         total: 0,
         source: serde_json::json!({"kind":"cli"}),
     };
     for (i, order) in orders.into_iter().enumerate() {
+        let external_id = order.external_id.clone();
         let (body, amount) = order
             .render(from, today)
             .with_context(|| format!("Order {}", i + 1))?;
-        ensure!(
-            batch.ids.insert(sha(body.as_bytes())),
-            "Duplicate payment in batch"
-        );
+        let fingerprint = sha(body.as_bytes());
+        if let Some(id) = external_id {
+            ensure!(
+                batch.external.insert(id, fingerprint.clone()).is_none(),
+                "Duplicate external ID in batch"
+            );
+        }
+        ensure!(batch.ids.insert(fingerprint), "Duplicate payment in batch");
         batch.total += u128::from(amount);
         batch.xml.push_str(&body);
         ensure!(
@@ -285,6 +316,7 @@ impl Payments {
                     ss: self.ss,
                     message: self.message,
                     comment: self.comment,
+                    external_id: self.external_id,
                 })),
             })
         })

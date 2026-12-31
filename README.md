@@ -28,12 +28,12 @@ Scheduled sync never invokes these commands.
 
 ```sh
 fio-fetcher payment --dry --profile example --to 107-1000000013/0800 \
-  --amount 250.50 --date 2099-12-01 --vs 00012 --message "Test"
+  --amount 250.50 --date 2099-12-01 --vs 00012 --external-id INV-42 --comment "Test"
 ```
 
 Supply `--to` and `--amount` (decimal comma or point). The optional `--date`
 defaults to today in Prague. Other optional flags are `--vs`, `--ks`, `--ss`,
-`--message` and `--comment`. Arguments can appear in process lists and
+`--message`, `--external-id` and `--comment`. Arguments can appear in process lists and
 shell history. For sensitive fields prefer JSON and disable shell tracing.
 
 ### One payment or a batch from JSON
@@ -67,7 +67,8 @@ orders fail the entire request. Use strings for all fields inside an order.
 | `vs`, `ss` | no | 1–10 digits each |
 | `ks` | no | 1–4 digits |
 | `message` | no | Message for the recipient, 1–140 characters |
-| `comment` | no | Sender’s own note, 1–140 characters |
+| `external_id` | no | Case-sensitive per-order reference, unique per source account |
+| `comment` | no | Sender’s own note, truncated to fit when an external ID is present |
 
 Both text fields reject control characters. The [Fio XML type schema](https://www.fio.cz/schema/fio_xml_type.xsd)
 limits comments to 140 characters even though the manual lists 255.
@@ -92,6 +93,25 @@ Optional `--confirm-sha256` binds either upload to the exact XML reviewed
 during preview. Mismatches fail before upload. Accepted submissions return
 JSON with `status`, bank `code` and `instruction_ids`. Validation errors,
 rejections and uncertain outcomes exit nonzero. Never retry automatically.
+
+### Optional external ID
+
+Use `--external-id INV-42` or set `"external_id": "INV-42"` on individual
+JSON orders. The ID is tracked in the account’s local SQLite journal.
+Fio receives it only as part of the sender comment. With no note the comment
+is `INV-42`. With a note it becomes `INV-42 :: Test`. The recipient message
+stays separate. Avoid sensitive identifiers. The ID must be nonempty with
+no surrounding whitespace. It is never shortened. The combined comment
+is limited to 140 Unicode characters. With a nonblank note, leave room for
+the separator and at least one note character (ID up to 135 characters).
+
+A repeated accepted request with an ID on every order and the same set of
+rendered orders returns the stored import receipt with `replayed: true`,
+without submitting again. This is the original receipt, not a current
+payment status query. A changed order under the same ID, an uncertain
+outcome or a partial overlap blocks the entire submission. A definitive
+rejection releases the reservation and preserves the previous record.
+Use an explicit date for reproducible requests. Dry runs never reserve IDs.
 
 ### Results and duplicate protection
 

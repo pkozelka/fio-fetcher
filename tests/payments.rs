@@ -349,3 +349,71 @@ fn profile_supplies_source_and_preserves_distinct_order_fields() {
         );
     }
 }
+
+#[test]
+fn external_id_prefix_is_exact_and_unicode_safe() {
+    let h = fixture();
+    let note = "ž".repeat(150);
+    let r = cmd(&h)
+        .args([
+            "--dry",
+            "--to",
+            "1000000013/0800",
+            "--amount",
+            "1",
+            "--external-id",
+            "REF&1",
+            "--comment",
+            &note,
+            "--message",
+            "Separate",
+            "--export-xml",
+            "one.xml",
+        ])
+        .output()
+        .unwrap();
+    assert!(r.status.success());
+    let xml = fs::read_to_string(h.path().join("one.xml")).unwrap();
+    assert!(xml.contains(&format!(
+        "<comment>REF&amp;1 :: {}</comment>",
+        "ž".repeat(131)
+    )));
+    assert!(xml.contains("<messageForRecipient>Separate</messageForRecipient>"));
+    let mut a = order();
+    a["external_id"] = json!("ID1");
+    let mut b = order();
+    b["external_id"] = json!("ID2");
+    b["comment"] = json!("note");
+    input(&h, json!([a, b]));
+    let r = json_cmd(&h)
+        .args(["--dry", "--input", "in.json", "--export-xml", "two.xml"])
+        .output()
+        .unwrap();
+    assert!(r.status.success());
+    let xml = fs::read_to_string(h.path().join("two.xml")).unwrap();
+    assert!(
+        xml.contains("<comment>ID1</comment>") && xml.contains("<comment>ID2 :: note</comment>")
+    );
+    b["external_id"] = json!("ID1");
+    input(&h, json!([a, b]));
+    assert!(
+        !json_cmd(&h)
+            .args(["--dry", "--input", "in.json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for id in ["".to_string(), "x".repeat(141), " trailing ".to_string()] {
+        a["external_id"] = json!(id);
+        input(&h, a.clone());
+        assert!(
+            !json_cmd(&h)
+                .args(["--dry", "--input", "in.json"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}

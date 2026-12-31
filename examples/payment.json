@@ -1,5 +1,4 @@
 {
-  "account_from": "1000000005",
   "orders": {
     "account_to": "107-1000000013",
     "bank_code": "0800",
@@ -7,6 +6,8 @@
     "amount": "250.50",
     "date": "2099-12-01",
     "vs": "00012",
-    "message": "Test & review"
+    "ss": "0007",
+    "message": "Test & review",
+    "comment": "Internal reference"
   }
 }

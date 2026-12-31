@@ -50,9 +50,11 @@ fio-fetcher payment-json --dry --profile example --input orders.json --export-xm
 
 The [single order](examples/payment.json) and [batch](examples/payment-batch.json)
 are synthetic. Use a matching test profile for local validation.
-The root object has two required keys. `account_from` is the source account
-number as a string without /2010 and must match the profile. `orders` is
-one object or a nonempty array of objects. Unknown fields and duplicate
+Only `orders` is required at the root. Supply one object or a nonempty array.
+The selected profile supplies the mandatory XML `accountFrom` for every order.
+For scripts using multiple accounts, optionally set `account_from` to the
+expected account number as a string without /2010. A mismatch fails before
+upload. The token is never used to discover the source account. Unknown fields and duplicate
 orders fail the entire request. Use strings for all fields inside an order.
 
 | Field | Required | Format |
@@ -64,7 +66,11 @@ orders fail the entire request. Use strings for all fields inside an order.
 | `date` | yes | `YYYY-MM-DD`, today or later in Prague |
 | `vs`, `ss` | no | 1–10 digits each |
 | `ks` | no | 1–4 digits |
-| `message`, `comment` | no | Recipient message and private note, each 1–140 characters, no control characters |
+| `message` | no | Message for the recipient, 1–140 characters |
+| `comment` | no | Sender’s own note, 1–140 characters |
+
+Both text fields reject control characters. The [Fio XML type schema](https://www.fio.cz/schema/fio_xml_type.xsd)
+limits comments to 140 characters even though the manual lists 255.
 
 ### Script execution
 

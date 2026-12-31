@@ -21,10 +21,13 @@ pub struct Payments {
     vs: Option<String>,
     #[arg(long)]
     ks: Option<String>,
+    /// Specific symbol (1–10 digits).
     #[arg(long)]
     ss: Option<String>,
+    /// Message for the recipient (up to 140 characters).
     #[arg(long)]
     message: Option<String>,
+    /// Sender’s own note (up to 140 characters).
     #[arg(long)]
     comment: Option<String>,
 }
@@ -59,8 +62,14 @@ struct Common {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
-    account_from: String,
+    #[serde(default, deserialize_with = "source_account")]
+    account_from: Option<String>,
     orders: Orders,
+}
+
+// Omission selects the profile. Explicit null must not disable a source check.
+fn source_account<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -202,11 +211,13 @@ impl Order {
 }
 
 fn prepare(input: Input, account: &str, today: Date) -> Result<Batch> {
-    let from = account_part(&input.account_from, 10)?;
-    ensure!(
-        from == account_part(account, 10)?,
-        "Source does not match selected account"
-    );
+    let from = account_part(account, 10)?;
+    if let Some(expected) = input.account_from {
+        ensure!(
+            from == account_part(&expected, 10)?,
+            "Source does not match selected account"
+        );
+    }
     let orders = match input.orders {
         Orders::One(order) => vec![*order],
         Orders::Many(v) => v,
@@ -260,9 +271,9 @@ fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>> {
 impl Payments {
     pub fn run(self) -> Result<()> {
         let (to, bank) = self.to.split_once('/').context("Expected account/bank")?;
-        self.common.run(None, |from, today| {
+        self.common.run(None, |today| {
             Ok(Input {
-                account_from: from.to_owned(),
+                account_from: None,
                 orders: Orders::One(Box::new(Order {
                     account_to: to.to_owned(),
                     bank_code: bank.to_owned(),
@@ -300,7 +311,7 @@ impl PaymentJson {
         };
         let input: Input = serde_json::from_slice(&raw)
             .map_err(|_| anyhow::anyhow!("Invalid payment JSON or unknown fields"))?;
-        self.common.run(Some((raw, source)), |_, _| Ok(input))
+        self.common.run(Some((raw, source)), |_| Ok(input))
     }
 }
 
@@ -308,13 +319,13 @@ impl Common {
     fn run(
         self,
         source: Option<(Vec<u8>, Value)>,
-        make: impl FnOnce(&str, Date) -> Result<Input>,
+        make: impl FnOnce(Date) -> Result<Input>,
     ) -> Result<()> {
         let resolved = self.location.resolve()?;
         let from = &resolved.local.account;
         let today = bank::today()?;
         let mut summary = serde_json::json!({"status":"preview","currency":"CZK"});
-        let mut batch = prepare(make(from, today)?, from, today)?;
+        let mut batch = prepare(make(today)?, from, today)?;
         if let Some((raw, mut metadata)) = source {
             metadata["sha256"] = sha(&raw).into();
             metadata["md5"] = format!("{:x}", md5::compute(&raw)).into();

@@ -289,3 +289,63 @@ fn json_stdin_is_noninteractive_and_dry_is_explicit() {
     );
     assert!(!h.path().join("1000000005.payments.sqlite").exists());
 }
+
+#[test]
+fn profile_supplies_source_and_preserves_distinct_order_fields() {
+    let h = fixture();
+    private(&h, "in.json", include_bytes!("../examples/payment.json"));
+    let out = json_cmd(&h)
+        .args(["--dry", "--input", "in.json", "--export-xml", "order.xml"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let xml = fs::read_to_string(h.path().join("order.xml")).unwrap();
+    for field in [
+        "<accountFrom>1000000005</accountFrom>",
+        "<ss>0007</ss>",
+        "<messageForRecipient>Test &amp; review</messageForRecipient>",
+        "<comment>Internal reference</comment>",
+    ] {
+        assert!(xml.contains(field));
+    }
+    let cli = cmd(&h)
+        .args([
+            "--dry",
+            "--to",
+            "107-1000000013/0800",
+            "--amount",
+            "250.50",
+            "--date",
+            "2099-12-01",
+            "--vs",
+            "00012",
+            "--ss",
+            "0007",
+            "--message",
+            "Test & review",
+            "--comment",
+            "Internal reference",
+        ])
+        .output()
+        .unwrap();
+    assert!(cli.status.success());
+    let digest = |raw: &[u8]| serde_json::from_slice::<Value>(raw).unwrap()["xml_sha256"].clone();
+    assert_eq!(digest(&cli.stdout), digest(&out.stdout));
+    for invalid in [Value::Null, json!(""), json!("1000000021")] {
+        private(
+            &h,
+            "in.json",
+            json!({"account_from":invalid,"orders":order()})
+                .to_string()
+                .as_bytes(),
+        );
+        assert!(
+            !json_cmd(&h)
+                .args(["--dry", "--input", "in.json"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}

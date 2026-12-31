@@ -129,3 +129,31 @@ fn refuse_bad_orders_without_echoing_input() {
         assert!(!String::from_utf8_lossy(&r.stderr).contains("1000000013"));
     }
 }
+
+#[test]
+fn submission_requires_explicit_review_and_separate_credential() {
+    let h = fixture();
+    input(&h, order());
+    let preview = cmd(&h).args(["--input", "in.json"]).output().unwrap();
+    let v: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let hash = v["xml_sha256"].as_str().unwrap();
+    let mut c = cmd(&h);
+    c.args(["--submit", "--payment-token-file", "missing"]);
+    let out = c.output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("terminal"));
+    c.args(["--input", "in.json"]);
+    let out = c.output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("SHA-256"));
+    let mut other = order();
+    other["amount"] = json!("0.11");
+    input(&h, other);
+    c.args(["--confirm-sha256", hash]);
+    let out = c.output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("SHA-256"));
+    input(&h, order());
+    private(&h, "missing", b"not-a-token");
+    let out = c.output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Invalid payment credential"));
+    assert!(!h.path().join("1000000005.payments.sqlite").exists());
+}

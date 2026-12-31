@@ -1,7 +1,9 @@
 //! Domestic payment preparation is independent of scheduled archive operations.
+mod submit;
 use super::*;
 use serde::Deserialize;
 use std::collections::BTreeSet;
+use std::io::IsTerminal;
 
 #[derive(clap::Args)]
 pub struct Payments {
@@ -13,6 +15,15 @@ pub struct Payments {
     /// Write a new private XML file for local review. Never overwrites.
     #[arg(long)]
     export_xml: Option<PathBuf>,
+    /// Upload for separate signature in Fio. Never authorizes a transfer.
+    #[arg(long, requires_all=["payment_token_file","profile"], conflicts_with="export_xml")]
+    submit: bool,
+    /// Dedicated owner-only payment credential. Never defaults to a sync token.
+    #[arg(long, requires = "submit")]
+    payment_token_file: Option<PathBuf>,
+    /// Required with --submit --input. Exact XML SHA-256 from the preview.
+    #[arg(long,requires_all=["submit","input"])]
+    confirm_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -231,7 +242,9 @@ fn optional(label: &str) -> Result<Option<String>> {
 
 fn single(from: &str, today: Date) -> Result<Input> {
     account_part(from, 10)?;
-    eprintln!("Domestic CZK payment from {from}/2010");
+    if std::io::stderr().is_terminal() {
+        eprintln!("Domestic CZK payment from {from}/2010");
+    }
     let recipient = prompt("Recipient account (prefix-number/bank or number/bank)")?;
     let (to, bank) = recipient.split_once('/').context("Expected account/bank")?;
     let order = Order {
@@ -255,6 +268,11 @@ fn single(from: &str, today: Date) -> Result<Input> {
 
 impl Payments {
     pub fn run(self) -> Result<()> {
+        let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+        ensure!(
+            !self.submit || self.input.is_some() || terminal,
+            "Interactive submission requires a terminal"
+        );
         let resolved = self.location.resolve()?;
         let from = &resolved.local.account;
         let today = bank::today()?;
@@ -272,7 +290,7 @@ impl Payments {
         let batch = prepare(input, from, today)?;
         let xml = batch.xml.as_bytes();
         let digest = sha(xml);
-        if self.input.is_none() {
+        if self.input.is_none() && terminal {
             let doc = roxmltree::Document::parse(&batch.xml)?;
             let get = |tag: &str| {
                 doc.descendants()
@@ -304,6 +322,30 @@ impl Payments {
         summary["xml_sha256"] = digest.clone().into();
         summary["xml_md5"] = format!("{:x}", md5::compute(xml)).into();
         summary["xml_bytes"] = xml.len().into();
+        if self.submit {
+            if self.input.is_some() {
+                ensure!(
+                    self.confirm_sha256.as_deref() == Some(&digest),
+                    "Review the batch and confirm the exact XML SHA-256"
+                );
+            } else {
+                ensure!(
+                    prompt("Type SUBMIT to send for signature in Fio, anything else cancels")?
+                        == "SUBMIT",
+                    "Cancelled; nothing uploaded"
+                );
+            }
+            return submit::submit(
+                &resolved.local,
+                resolved.token_file.as_deref(),
+                self.payment_token_file
+                    .as_deref()
+                    .context("Missing payment credential")?,
+                &batch,
+                today,
+                &mut summary,
+            );
+        }
         println!("{summary}");
         Ok(())
     }

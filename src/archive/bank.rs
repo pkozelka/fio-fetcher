@@ -65,7 +65,7 @@ pub(super) fn open_credential(path: &Path) -> Result<File> {
     );
     Ok(f)
 }
-fn token(path: &Path) -> Result<String> {
+pub(super) fn token(path: &Path) -> Result<String> {
     let bytes = read_limited(open_credential(path)?, 256)?;
     let t = std::str::from_utf8(&bytes)
         .map_err(|_| anyhow::anyhow!("Invalid credential"))?

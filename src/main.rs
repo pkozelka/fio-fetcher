@@ -16,7 +16,7 @@ use storage::TransactionStorage;
 #[command(name = "fio-fetcher")]
 #[command(
     version,
-    about = "Fetch FIO Banka transactions via REST API and store them locally or in Google Sheets"
+    about = "Archive Fio transactions and prepare domestic payments for bank approval"
 )]
 struct Cli {
     /// Increase verbosity (-v for info, -vv for debug)

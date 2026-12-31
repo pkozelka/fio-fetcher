@@ -157,3 +157,30 @@ fn submission_requires_explicit_review_and_separate_credential() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("Invalid payment credential"));
     assert!(!h.path().join("1000000005.payments.sqlite").exists());
 }
+
+#[test]
+fn validate_source_file_and_canonical_duplicate() {
+    let h = fixture();
+    let mut c = cmd(&h);
+    c.args(["--input", "in.json"]);
+    input(&h, order());
+    let path = h.path().join("in.json");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!c.output().unwrap().status.success());
+    private(
+        &h,
+        "in.json",
+        json!({"account_from":"1000000021","orders":order()})
+            .to_string()
+            .as_bytes(),
+    );
+    assert!(!c.output().unwrap().status.success());
+    let mut repeated = order();
+    repeated["amount"] = json!("0.1");
+    repeated["account_to"] = json!("000107-1000000013");
+    input(&h, json!([order(), repeated]));
+    assert!(!c.output().unwrap().status.success());
+    fs::rename(&path, h.path().join("actual")).unwrap();
+    std::os::unix::fs::symlink("actual", path).unwrap();
+    assert!(!c.output().unwrap().status.success());
+}

@@ -86,7 +86,8 @@ fn reserve(db: &mut Connection, batch: &Batch, digest: &str, now: i64) -> Result
         "PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS requests (
             id INTEGER PRIMARY KEY, digest TEXT NOT NULL, started INTEGER NOT NULL,
-            status TEXT NOT NULL, code INTEGER, instructions TEXT);
+            status TEXT NOT NULL, code INTEGER, instructions TEXT,
+            source TEXT NOT NULL, xml_md5 TEXT NOT NULL, xml_bytes INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS orders (
             fingerprint TEXT PRIMARY KEY, request INTEGER NOT NULL REFERENCES requests(id));",
     )?;
@@ -99,8 +100,8 @@ fn reserve(db: &mut Connection, batch: &Batch, digest: &str, now: i64) -> Result
         );
     }
     tx.execute(
-        "INSERT INTO requests(digest,started,status) VALUES(?,?,'unconfirmed')",
-        params![digest, now],
+        "INSERT INTO requests(digest,started,status,source,xml_md5,xml_bytes) VALUES(?,?,'unconfirmed',?,?,?)",
+        params![digest, now, batch.source.to_string(), format!("{:x}",md5::compute(batch.xml.as_bytes())),batch.xml.len()],
     )?;
     let id = tx.last_insert_rowid();
     for key in &batch.ids {
@@ -205,6 +206,7 @@ mod tests {
             ids: items.iter().map(|s| sha(s.as_bytes())).collect(),
             xml: items.join(""),
             total: 1,
+            source: Value::Null,
         }
     }
 

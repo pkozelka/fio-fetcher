@@ -59,6 +59,7 @@ struct Batch {
     xml: String,
     ids: BTreeSet<String>,
     total: u128,
+    source: Value,
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -158,7 +159,7 @@ impl Order {
                         && v.chars().count() <= 140
                         && !v
                             .chars()
-                            .any(|c| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}')),
+                            .any(|c| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')),
                     "Invalid {name} text"
                 );
                 field(&mut xml, name, &v);
@@ -185,6 +186,7 @@ fn prepare(input: Input, account: &str, today: Date) -> Result<Batch> {
         xml: String::from(r#"<?xml version="1.0" encoding="UTF-8"?><Import><Orders>"#),
         ids: BTreeSet::new(),
         total: 0,
+        source: serde_json::json!({"kind":"interactive"}),
     };
     for (i, order) in orders.into_iter().enumerate() {
         let (body, amount) = order
@@ -287,7 +289,11 @@ impl Payments {
         } else {
             single(from, today)?
         };
-        let batch = prepare(input, from, today)?;
+        let mut batch = prepare(input, from, today)?;
+        if let Some(path) = &self.input {
+            batch.source = serde_json::json!({"kind":"json","path":std::path::absolute(path)?,
+                "sha256":summary["input_sha256"],"md5":summary["input_md5"],"bytes":summary["input_bytes"]});
+        }
         let xml = batch.xml.as_bytes();
         let digest = sha(xml);
         if self.input.is_none() && terminal {
@@ -317,6 +323,7 @@ impl Payments {
             f.write_all(xml)?;
             f.sync_all()?;
         }
+        summary["observed_utc"] = chrono::Utc::now().to_rfc3339().into();
         summary["count"] = batch.ids.len().into();
         summary["total_czk"] = money(batch.total).into();
         summary["xml_sha256"] = digest.clone().into();

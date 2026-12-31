@@ -188,6 +188,24 @@ impl Source {
         read_limited(response, LIMIT)
     }
 }
+
+#[derive(Debug)]
+pub struct BankError(u16);
+impl BankError {
+    pub fn locked(error: &anyhow::Error) -> bool {
+        matches!(error.downcast_ref::<Self>(), Some(Self(422)))
+    }
+    pub fn kind(&self) -> &'static str {
+        status_error(self.0)
+    }
+}
+impl std::fmt::Display for BankError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}: {}", self.0, self.kind())
+    }
+}
+impl std::error::Error for BankError {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,20 +258,3 @@ mod tests {
         }
     }
 }
-
-#[derive(Debug)]
-pub struct BankError(u16);
-impl BankError {
-    pub fn locked(error: &anyhow::Error) -> bool {
-        matches!(error.downcast_ref::<Self>(), Some(Self(422)))
-    }
-    pub fn kind(&self) -> &'static str {
-        status_error(self.0)
-    }
-}
-impl std::fmt::Display for BankError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "HTTP {}: {}", self.0, self.kind())
-    }
-}
-impl std::error::Error for BankError {}

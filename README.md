@@ -13,6 +13,135 @@ CLI to fetch Czech FIO banka transactions via their REST API and store them loca
 - Multi-account support via config file (`list-accounts` subcommand)
 - **Google Sheets storage** (feature-gated) — stores transactions in a Google Sheets spreadsheet with year tabs
 
+## Domestic CZK payments for signature
+
+**Both commands upload to Fio by default. Add `--dry` for offline preview.**
+Neither command prompts. An upload requires a named CZK profile and a
+dedicated private token with payment import permission. Pass the file via
+`--payment-token-file` or configure it in a separate owner-only
+`payments.toml` alongside `archive.toml` (also when using `--config`).
+
+```toml
+[accounts.example]
+account_id = "1000000005"
+payment_token_file = "tokens/example-payments.token"
+```
+
+The account ID must match the named archive profile exactly. Relative token
+paths resolve beside the configuration file. An explicit CLI path takes
+precedence. Dry runs skip payment settings and credentials.
+Keep it outside Git. There is no fallback to the sync token or `FIO_TOKEN`.
+The bank still requires a separate signature under **Přehledy → Příkazy
+k podpisu**. Review the recipient, account and due date before signing.
+See [Fio API section 6](https://www.fio.cz/docs/cz/API_Bankovnictvi.pdf#page=40).
+Scheduled sync never invokes these commands.
+
+### One payment from flags
+
+```sh
+fio-fetcher payment --dry --profile example --to 107-1000000013/0800 \
+  --amount 250.50 --date 2099-12-01 --vs 00012 --external-id INV-42 --comment "Test"
+```
+
+Supply `--to` and `--amount` (decimal comma or point). The optional `--date`
+defaults to today in Prague. Other optional flags are `--vs`, `--ks`, `--ss`,
+`--message`, `--external-id` and `--comment`. Arguments can appear in process lists and
+shell history. For sensitive fields prefer JSON and disable shell tracing.
+
+### One payment or a batch from JSON
+
+`payment-json` reads one UTF-8 JSON document from stdin until EOF
+(default or `--input -`) or from an owner-only regular file (`--input FILE`,
+mode 600). The input and generated XML are each limited to 2,000,000 bytes.
+An interactive terminal is rejected as input. Use a pipe or redirection.
+
+```sh
+fio-fetcher payment-json --dry --profile example < examples/payment.json
+fio-fetcher payment-json --dry --profile example --input orders.json --export-xml review.xml
+```
+
+The [single order](examples/payment.json) and [batch](examples/payment-batch.json)
+are synthetic. Use a matching test profile for local validation.
+Only `orders` is required at the root. Supply one object or a nonempty array.
+The selected profile supplies the mandatory XML `accountFrom` for every order.
+For scripts using multiple accounts, optionally set `account_from` to the
+expected account number as a string without /2010. A mismatch fails before
+upload. The token is never used to discover the source account. Unknown fields and duplicate
+orders fail the entire request. Use strings for all fields inside an order.
+
+| Field | Required | Format |
+| --- | --- | --- |
+| `account_to` | yes | Czech account number, optional prefix of 1–6 digits and hyphen, then 1–10 digits. Both parts must pass the checksum. |
+| `bank_code` | yes | Four digits, including leading zeros |
+| `currency` | yes | `CZK` |
+| `amount` | yes | Positive decimal with up to 16 integer digits and 0–2 fractional digits, e.g. `"250.50"` |
+| `date` | yes | `YYYY-MM-DD`, today or later in Prague |
+| `vs`, `ss` | no | 1–10 digits each |
+| `ks` | no | 1–4 digits |
+| `message` | no | Message for the recipient, 1–140 characters |
+| `external_id` | no | Case-sensitive per-order reference, unique per source account |
+| `comment` | no | Sender’s own note, truncated to fit when an external ID is present |
+
+Both text fields reject control characters. The [Fio XML type schema](https://www.fio.cz/schema/fio_xml_type.xsd)
+limits comments to 140 characters even though the manual lists 255.
+
+### Script execution
+
+For either command, `--dry` skips credential access and network requests.
+It prints one JSON object with `status: "preview"`, `count`, `total_czk` and
+`xml_sha256`. Optional `--export-xml` creates a new private file only in
+dry mode. Scripts should check the exit code before parsing stdout.
+
+**Live examples** (use only with authorized orders):
+
+```sh
+fio-fetcher payment --profile example --to "$RECIPIENT" --amount "$AMOUNT" \
+  --date "$DUE_DATE" --payment-token-file "$PAYMENT_TOKEN_FILE"
+fio-fetcher payment-json --profile example --payment-token-file "$PAYMENT_TOKEN_FILE" \
+  --confirm-sha256 "$REVIEWED_XML_SHA256" < orders.json
+```
+
+Optional `--confirm-sha256` binds either upload to the exact XML reviewed
+during preview. Mismatches fail before upload. Accepted submissions return
+JSON with `status`, bank `code` and `instruction_ids`. Validation errors,
+rejections and uncertain outcomes exit nonzero. Never retry automatically.
+
+### Optional external ID
+
+Use `--external-id INV-42` or set `"external_id": "INV-42"` on individual
+JSON orders. The ID is tracked in the account’s local SQLite journal.
+Fio receives it only as part of the sender comment. With no note the comment
+is `INV-42`. With a note it becomes `INV-42 :: Test`. The recipient message
+stays separate. Avoid sensitive identifiers. The ID must be nonempty with
+no surrounding whitespace. It is never shortened. The combined comment
+is limited to 140 Unicode characters. With a nonblank note, leave room for
+the separator and at least one note character (ID up to 135 characters).
+
+A repeated accepted request with an ID on every order and the same set of
+rendered orders returns the stored import receipt with `replayed: true`,
+without submitting again. This is the original receipt, not a current
+payment status query. A changed order under the same ID, an uncertain
+outcome or a partial overlap blocks the entire submission. A definitive
+rejection releases the reservation and preserves the previous record.
+Use an explicit date for reproducible requests. Dry runs never reserve IDs.
+
+### Results and duplicate protection
+
+- `awaiting_signature` and `awaiting_signature_with_warning` both mean
+  accepted. Review warnings in Fio. Never resend an accepted import.
+- `rejected` means the bank explicitly refused the batch. Correct the
+  input and preview again. Wait at least 31 seconds between submissions.
+- A timeout, interruption or unclear reply leaves an unconfirmed reservation.
+  Check the bank before taking further action. No automatic retry is made.
+
+Use one private data directory per source account. Back up the separate
+`ACCOUNT.payments.sqlite` journal there. It stores request fingerprints,
+source provenance, times, states and returned instruction IDs. Exact orders
+are reserved before sending, including across reordered or overlapping
+batches. This protection is local to that journal. Modified orders and
+submissions through other tools are outside its scope. There is no automatic
+release after a cancellation in online banking or an ambiguous result.
+
 ## Reliable local history sync
 
 Use a **read-only** token in a private file, never pass it as a CLI value or put

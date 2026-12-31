@@ -41,14 +41,25 @@ struct Account {
 }
 
 impl Location {
+    pub(super) fn payment_settings(&self) -> Result<(&str, PathBuf)> {
+        let name = self
+            .profile
+            .as_deref()
+            .context("Submission requires a named profile")?;
+        Ok((name, self.config_path()?.with_file_name("payments.toml")))
+    }
+    fn config_path(&self) -> Result<PathBuf> {
+        let path = self
+            .config
+            .clone()
+            .or_else(|| dirs::config_dir().map(|d| d.join("fio-fetcher/archive.toml")))
+            .context("Archive configuration directory unavailable; specify --config")?;
+        std::path::absolute(path).context("Invalid archive configuration path")
+    }
+
     pub fn resolve(&self) -> Result<Resolved> {
         if let Some(name) = &self.profile {
-            let path = self
-                .config
-                .clone()
-                .or_else(|| dirs::config_dir().map(|d| d.join("fio-fetcher/archive.toml")))
-                .context("Archive configuration directory unavailable; specify --config")?;
-            let path = std::path::absolute(path).context("Invalid archive configuration path")?;
+            let path = self.config_path()?;
             reject_symlink_components(&path).context("Archive configuration is inaccessible")?;
             let file = OpenOptions::new()
                 .read(true)
